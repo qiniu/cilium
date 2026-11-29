@@ -33,7 +33,7 @@ func (n nft) run(ctx context.Context, input string, args ...string) ([]byte, err
 type inventory struct {
 	present, base, vipMap, legacy bool
 	rates                         rates
-	broken                        map[listener]bool
+	broken                        map[string]bool
 }
 type listing struct {
 	Objects []struct {
@@ -62,7 +62,7 @@ func (n nft) read(ctx context.Context) (inventory, error) {
 	}
 	for _, o := range tables.Objects {
 		if t := o.Table; t != nil && t.Family == "ip" && t.Name == table {
-			s.legacy = t.Comment == legacyOwner
+			s.legacy = t.Comment == "cilium:vip-ingress:v1" || t.Comment == "cilium:vip-ingress:v2"
 			if t.Comment != owner && !s.legacy {
 				return s, fmt.Errorf("refusing to modify foreign table %s", table)
 			}
@@ -103,14 +103,14 @@ func (n nft) read(ctx context.Context) (inventory, error) {
 			return s, e
 		}
 		if _, ok := s.rates[key]; ok {
-			return s, fmt.Errorf("duplicate installed listener %s", key)
+			return s, fmt.Errorf("duplicate installed Service bucket %s", key)
 		}
 		s.rates[key] = rate
 	}
 	for key, rate := range s.rates {
 		if !intact(rules[chainName(key, rate)], rate) {
 			if s.broken == nil {
-				s.broken = map[listener]bool{}
+				s.broken = map[string]bool{}
 			}
 			s.broken[key] = true
 		}
@@ -140,19 +140,19 @@ func intact(rules [][]map[string]json.RawMessage, rate uint64) bool {
 	return l.Inv && l.Per == "second" && l.Rate*units[l.RateUnit] == rate && l.Burst*units[l.BurstUnit] == burstBytes(rate)
 }
 
-// One atomic nft transaction. Keep an unchanged listener's chain, token bucket
-// and counters, even when another listener changes or the watcher restarts.
-func (c config) batch(old inventory, wanted rates) string {
+// One atomic transaction: changing the listener map must not reset a
+// Service's bucket or its counters unless its own rate changes.
+func (c config) batch(old inventory, p policy) string {
 	var b strings.Builder
 	line := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
+	wanted := p.rates
 	if len(wanted) == 0 {
 		if old.present {
 			line("delete table ip %s", table)
 		}
 		return b.String()
 	}
-	// Replace the owned v1 IP-only map in the same transaction. An old
-	// wildcard must not shadow the new per-listener decision.
+	// Replace both earlier owned schemas (IP-only and per-port) atomically.
 	if old.legacy {
 		line("delete table ip %s", table)
 		old = inventory{}
@@ -170,12 +170,7 @@ func (c config) batch(old inventory, wanted rates) string {
 	} else {
 		line("flush map ip %s vips", table)
 	}
-	sortedListeners := func(m rates) []listener {
-		return slices.SortedFunc(maps.Keys(m), func(a, b listener) int {
-			return cmp.Or(a.ip.Compare(b.ip), cmp.Compare(a.proto, b.proto), cmp.Compare(a.port, b.port))
-		})
-	}
-	for _, key := range sortedListeners(old.rates) {
+	for _, key := range slices.Sorted(maps.Keys(old.rates)) {
 		rate := old.rates[key]
 		if next, ok := wanted[key]; !ok || rate != next || old.broken[key] {
 			ch := chainName(key, rate)
@@ -183,7 +178,7 @@ func (c config) batch(old inventory, wanted rates) string {
 			line("delete chain ip %s %s", table, ch)
 		}
 	}
-	for _, key := range sortedListeners(wanted) {
+	for _, key := range slices.Sorted(maps.Keys(wanted)) {
 		rate := wanted[key]
 		ch := chainName(key, rate)
 		if prev, ok := old.rates[key]; !ok || prev != rate || old.broken[key] {
@@ -196,12 +191,23 @@ func (c config) batch(old inventory, wanted rates) string {
 				line("add rule ip %s %s counter return", table, ch)
 			}
 		}
-		line("add element ip %s vips { %s : jump %s }", table, key, ch)
 	}
 	devices := make([]string, len(c.devices))
 	for i, s := range c.devices {
 		devices[i] = strconv.Quote(s)
 	}
-	line("add rule ip %s pre iifname { %s } ip saddr { %s } meta l4proto { tcp, udp, sctp } ip daddr . meta l4proto . th dport vmap @vips", table, strings.Join(devices, ", "), strings.Join(c.prefixes, ", "))
+	boundary := fmt.Sprintf("iifname { %s } ip saddr { %s }", strings.Join(devices, ", "), strings.Join(c.prefixes, ", "))
+	for _, key := range slices.SortedFunc(maps.Keys(p.targets), func(a, b listener) int {
+		return cmp.Or(a.ip.Compare(b.ip), cmp.Compare(a.proto, b.proto), cmp.Compare(a.port, b.port))
+	}) {
+		ids := p.targets[key]
+		// An identical tuple has no Service identity on the wire. Apply
+		// every claiming Service's budget; distinct ports need only the map.
+		for _, id := range ids[1:] {
+			line("add rule ip %s pre %s ip daddr %s %s dport %d jump %s", table, boundary, key.ip, strings.ToLower(string(key.proto)), key.port, chainName(id, wanted[id]))
+		}
+		line("add element ip %s vips { %s : jump %s }", table, key, chainName(ids[0], wanted[ids[0]]))
+	}
+	line("add rule ip %s pre %s meta l4proto { tcp, udp, sctp } ip daddr . meta l4proto . th dport vmap @vips", table, boundary)
 	return b.String()
 }

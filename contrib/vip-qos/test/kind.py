@@ -3,7 +3,7 @@
 """Disposable IPv4 kind fixture; see README. Never invent/update Service status."""
 
 import concurrent.futures
-import ipaddress
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -77,7 +77,8 @@ def pod(name, node):
     run(p + ["wait", "--for=condition=Ready", "pod/" + name, "--timeout=90s"])
 
 
-ports = {"a": 18080, "b": 18081, "free": 18082}
+ports = {"a": [18080, 18083], "b": [18081], "free": [18082]}
+ids = {}
 
 
 def svc(name, cap, shared_ip=None):
@@ -100,8 +101,12 @@ def svc(name, cap, shared_ip=None):
                 selector={"vipq": "backend"},
                 ports=[
                     dict(
-                        name="upload", protocol="UDP", port=ports[name], targetPort=9000
+                        name=f"upload-{port}",
+                        protocol="UDP",
+                        port=port,
+                        targetPort=9000,
                     )
+                    for port in ports[name]
                 ],
             ),
         )
@@ -117,6 +122,9 @@ def svc(name, cap, shared_ip=None):
     )
     s = obj(p + ["get", "svc", name, "-o", "json"])
     (out / (name + ".json")).write_text(json.dumps(s))
+    ids[name] = hashlib.sha256(
+        f"{ns}/{name}/{s['metadata']['uid']}".encode()
+    ).hexdigest()
     assert not s["spec"].get("externalIPs")
     return s["status"]["loadBalancer"]["ingress"][0]["ip"]
 
@@ -131,12 +139,12 @@ def view(node):
     return json.loads(proc.stdout)["nftables"]
 
 
-def chain(ip, port, local):
-    return f"v_{ipaddress.ip_address(ip).packed.hex()}_udp_{port}_{local}"
+def chain(service, local):
+    return f"s_{ids[service]}_{local}"
 
 
-def stats(node, ip, port, cap):
-    name = chain(ip, port, cap * 125000 // len(members) if node in members else 0)
+def stats(node, service, cap):
+    name = chain(service, cap * 125000 // len(members) if node in members else 0)
     rules = [
         x["rule"]["expr"] for x in view(node) if x.get("rule", {}).get("chain") == name
     ]
@@ -156,16 +164,14 @@ def phase(tag, a_cap, backs):
     def converged():
         try:
             return all(
-                "drop" in stats(n, vips[v], ports[v], cap[v])
-                for n in nodes
-                for v in active
+                "drop" in stats(n, v, cap[v]) for n in nodes for v in active
             ) and (
                 a_cap
                 or all(
                     not any(
                         x.get("chain", {})
                         .get("name", "")
-                        .startswith(chain(vips["a"], ports["a"], 0)[:-1])
+                        .startswith(chain("a", 0)[:-1])
                         for x in view(n)
                     )
                     for n in nodes
@@ -200,7 +206,7 @@ def phase(tag, a_cap, backs):
         for n in nodes:
             for v in active:
                 t = time.monotonic()
-                counters = stats(n, vips[v], ports[v], cap[v])
+                counters = stats(n, v, cap[v])
                 data[n, v] = (counters, (t + time.monotonic()) / 2)
         return data
 
@@ -222,7 +228,7 @@ def phase(tag, a_cap, backs):
                     "-",
                     "send",
                     vips[v],
-                    str(ports[v]),
+                    str(ports[v][i % len(ports[v])]),
                     tag + v + str(i),
                     "20",
                     str(start),
@@ -241,7 +247,7 @@ def phase(tag, a_cap, backs):
                     "/probe/traffic.py",
                     "send",
                     vips["a"],
-                    str(ports["a"]),
+                    str(ports["a"][0]),
                     tag + "i",
                     "18",
                     str(start),
@@ -367,7 +373,7 @@ try:
             "svc",
             "a",
             "--overwrite",
-            'qos.cilium.io/vip-ingress-bandwidth={"udp/18080":"20M"}',
+            "qos.cilium.io/vip-ingress-bandwidth=20M",
         ]
     )
     phase("updated", 20, ["one", "two"])

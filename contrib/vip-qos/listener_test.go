@@ -71,7 +71,7 @@ func TestPrivilegedSamePortDifferentProtocols(t *testing.T) {
 		require.True(t, ne.Timeout())
 		old, err := n.read(ctx)
 		require.NoError(t, err)
-		_, err = n.run(ctx, cfg.batch(old, nil), "-f", "-")
+		_, err = n.run(ctx, cfg.batch(old, policy{}), "-f", "-")
 		require.NoError(t, err)
 		send()
 		require.NoError(t, udp.SetReadDeadline(time.Now().Add(time.Second)))

@@ -12,7 +12,8 @@ k=(kubectl --context "kind-$CLUSTER"); ns="vip-tcp-$$"; p=("${k[@]}" -n "$ns"); 
 "${p[@]}" annotate svc vip qos.cilium.io/vip-ingress-bandwidth=10M
 "${p[@]}" wait --for=jsonpath='{.status.loadBalancer.ingress[0].ip}' svc/vip --timeout=120s
 vip=$("${p[@]}" get svc vip -o jsonpath='{.status.loadBalancer.ingress[0].ip}');backend=$("${p[@]}" get pod server -o jsonpath='{.status.podIP}')
-chain=$(python3 -c 'import ipaddress,sys;print("v_"+ipaddress.ip_address(sys.argv[1]).packed.hex()+"_tcp_5201_1250000")' "$vip")
+uid=$("${p[@]}" get svc vip -o jsonpath='{.metadata.uid}')
+chain="s_$(printf '%s' "$ns/vip/$uid" | sha256sum | cut -d' ' -f1)_1250000"
 counters(){ docker exec "$CLUSTER-worker" nft -j list chain ip cilium_vip_qos "$chain"; }
 deadline=$((SECONDS+30)); until counters >"$dir/before.json" 2>/dev/null;do ((SECONDS<deadline))||exit 1;sleep 1;done
 # Publication, EndpointSlice programming and L2 advertisement are asynchronous.
