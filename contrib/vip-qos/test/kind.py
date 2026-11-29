@@ -77,22 +77,31 @@ def pod(name, node):
     run(p + ["wait", "--for=condition=Ready", "pod/" + name, "--timeout=90s"])
 
 
-def svc(name, cap):
+ports = {"a": 18080, "b": 18081, "free": 18082}
+
+
+def svc(name, cap, shared_ip=None):
+    annotations = {"metallb.io/allow-shared-ip": ns}
+    if shared_ip:
+        annotations["metallb.io/loadBalancerIPs"] = shared_ip
+    if cap:
+        annotations["qos.cilium.io/vip-ingress-bandwidth"] = f"{cap}M"
     apply(
         dict(
             apiVersion="v1",
             kind="Service",
             metadata=dict(
                 name=name,
-                annotations={"qos.cilium.io/vip-ingress-bandwidth": f"{cap}M"},
+                annotations=annotations,
             ),
             spec=dict(
                 type="LoadBalancer",
                 externalTrafficPolicy="Cluster",
                 selector={"vipq": "backend"},
                 ports=[
-                    dict(name=f"p{i}", protocol="UDP", port=i, targetPort=i)
-                    for i in [9000, 9001]
+                    dict(
+                        name="upload", protocol="UDP", port=ports[name], targetPort=9000
+                    )
                 ],
             ),
         )
@@ -122,12 +131,12 @@ def view(node):
     return json.loads(proc.stdout)["nftables"]
 
 
-def chain(ip, local):
-    return f"v_{ipaddress.ip_address(ip).packed.hex()}_{local}"
+def chain(ip, port, local):
+    return f"v_{ipaddress.ip_address(ip).packed.hex()}_udp_{port}_{local}"
 
 
-def stats(node, ip, cap):
-    name = chain(ip, cap * 125000 // len(members) if node in members else 0)
+def stats(node, ip, port, cap):
+    name = chain(ip, port, cap * 125000 // len(members) if node in members else 0)
     rules = [
         x["rule"]["expr"] for x in view(node) if x.get("rule", {}).get("chain") == name
     ]
@@ -141,20 +150,22 @@ def stats(node, ip, cap):
 
 
 def phase(tag, a_cap, backs):
-    cap = {"a": a_cap, "b": 15}
+    cap = {"a": a_cap, "b": 15, "free": 0}
     active = [v for v in cap if cap[v]]
 
     def converged():
         try:
             return all(
-                "drop" in stats(n, vips[v], cap[v]) for n in nodes for v in active
+                "drop" in stats(n, vips[v], ports[v], cap[v])
+                for n in nodes
+                for v in active
             ) and (
                 a_cap
                 or all(
                     not any(
                         x.get("chain", {})
                         .get("name", "")
-                        .startswith(chain(vips["a"], 0)[:-1])
+                        .startswith(chain(vips["a"], ports["a"], 0)[:-1])
                         for x in view(n)
                     )
                     for n in nodes
@@ -189,13 +200,13 @@ def phase(tag, a_cap, backs):
         for n in nodes:
             for v in active:
                 t = time.monotonic()
-                counters = stats(n, vips[v], cap[v])
+                counters = stats(n, vips[v], ports[v], cap[v])
                 data[n, v] = (counters, (t + time.monotonic()) / 2)
         return data
 
     start = time.time() + 4
     jobs = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
         for v in cap:
             for i, client in enumerate(clients):
                 cmd = [
@@ -211,7 +222,7 @@ def phase(tag, a_cap, backs):
                     "-",
                     "send",
                     vips[v],
-                    str(9000 + i),
+                    str(ports[v]),
                     tag + v + str(i),
                     "20",
                     str(start),
@@ -230,7 +241,7 @@ def phase(tag, a_cap, backs):
                     "/probe/traffic.py",
                     "send",
                     vips["a"],
-                    "9000",
+                    str(ports["a"]),
                     tag + "i",
                     "18",
                     str(start),
@@ -324,8 +335,11 @@ try:
     )
     pod("one", nodes[0])
     pod("internal", nodes[1])
-    vips = {"a": svc("a", 10), "b": svc("b", 15)}
-    assert vips["a"] != vips["b"]
+    ip = svc("a", 10)
+    vips = {"a": ip, "b": svc("b", 15, ip), "free": svc("free", 0, ip)}
+    assert set(vips.values()) == {
+        ip
+    }, "all Services must publish the same actual LB address"
     print("published", vips, flush=True)
     if mode == "multi":
         # Deterministic two-next-hop fixture: only here steer the external
@@ -340,7 +354,7 @@ try:
                     n,
                 ]
             )
-            for ip in vips.values():
+            for ip in set(vips.values()):
                 run(["docker", "exec", c, "ip", "route", "add", ip + "/32", "via", hop])
                 routes.append((c, ip))
     phase("one", 10, ["one"])
@@ -353,7 +367,7 @@ try:
             "svc",
             "a",
             "--overwrite",
-            "qos.cilium.io/vip-ingress-bandwidth=20M",
+            'qos.cilium.io/vip-ingress-bandwidth={"udp/18080":"20M"}',
         ]
     )
     phase("updated", 20, ["one", "two"])

@@ -4,11 +4,11 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
-	"net/netip"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -31,9 +31,9 @@ func (n nft) run(ctx context.Context, input string, args ...string) ([]byte, err
 }
 
 type inventory struct {
-	present, base, vipMap bool
-	rates                 rates
-	broken                map[netip.Addr]bool
+	present, base, vipMap, legacy bool
+	rates                         rates
+	broken                        map[listener]bool
 }
 type listing struct {
 	Objects []struct {
@@ -62,14 +62,15 @@ func (n nft) read(ctx context.Context) (inventory, error) {
 	}
 	for _, o := range tables.Objects {
 		if t := o.Table; t != nil && t.Family == "ip" && t.Name == table {
-			if t.Comment != owner {
+			s.legacy = t.Comment == legacyOwner
+			if t.Comment != owner && !s.legacy {
 				return s, fmt.Errorf("refusing to modify foreign table %s", table)
 			}
 			s.present = true
 			break
 		}
 	}
-	if !s.present {
+	if !s.present || s.legacy {
 		return s, nil
 	}
 	out, err = n.run(ctx, "", "-j", "list", "table", "ip", table)
@@ -97,21 +98,21 @@ func (n nft) read(ctx context.Context) (inventory, error) {
 		if o.Chain == nil || o.Chain.Name == "pre" {
 			continue
 		}
-		ip, rate, e := parseChain(o.Chain.Name)
+		key, rate, e := parseChain(o.Chain.Name)
 		if e != nil {
 			return s, e
 		}
-		if _, ok := s.rates[ip]; ok {
-			return s, fmt.Errorf("duplicate installed VIP %s", ip)
+		if _, ok := s.rates[key]; ok {
+			return s, fmt.Errorf("duplicate installed listener %s", key)
 		}
-		s.rates[ip] = rate
+		s.rates[key] = rate
 	}
-	for ip, rate := range s.rates {
-		if !intact(rules[chainName(ip, rate)], rate) {
+	for key, rate := range s.rates {
+		if !intact(rules[chainName(key, rate)], rate) {
 			if s.broken == nil {
-				s.broken = map[netip.Addr]bool{}
+				s.broken = map[listener]bool{}
 			}
-			s.broken[ip] = true
+			s.broken[key] = true
 		}
 	}
 	return s, nil
@@ -139,8 +140,8 @@ func intact(rules [][]map[string]json.RawMessage, rate uint64) bool {
 	return l.Inv && l.Per == "second" && l.Rate*units[l.RateUnit] == rate && l.Burst*units[l.BurstUnit] == burstBytes(rate)
 }
 
-// One atomic nft transaction. Keep an unchanged VIP's chain, token bucket
-// and counters, even when another VIP changes or the watcher restarts.
+// One atomic nft transaction. Keep an unchanged listener's chain, token bucket
+// and counters, even when another listener changes or the watcher restarts.
 func (c config) batch(old inventory, wanted rates) string {
 	var b strings.Builder
 	line := func(format string, args ...any) { fmt.Fprintf(&b, format+"\n", args...) }
@@ -149,6 +150,12 @@ func (c config) batch(old inventory, wanted rates) string {
 			line("delete table ip %s", table)
 		}
 		return b.String()
+	}
+	// Replace the owned v1 IP-only map in the same transaction. An old
+	// wildcard must not shadow the new per-listener decision.
+	if old.legacy {
+		line("delete table ip %s", table)
+		old = inventory{}
 	}
 	if !old.present {
 		line("create table ip %s { comment %q; }", table, owner)
@@ -159,23 +166,27 @@ func (c config) batch(old inventory, wanted rates) string {
 		line("flush chain ip %s pre", table)
 	}
 	if !old.vipMap {
-		line("add map ip %s vips { type ipv4_addr : verdict; }", table)
+		line("add map ip %s vips { type ipv4_addr . inet_proto . inet_service : verdict; }", table)
 	} else {
 		line("flush map ip %s vips", table)
 	}
-	sortIPs := func(m rates) []netip.Addr { return slices.SortedFunc(maps.Keys(m), netip.Addr.Compare) }
-	for _, ip := range sortIPs(old.rates) {
-		rate := old.rates[ip]
-		if next, ok := wanted[ip]; !ok || rate != next || old.broken[ip] {
-			ch := chainName(ip, rate)
+	sortedListeners := func(m rates) []listener {
+		return slices.SortedFunc(maps.Keys(m), func(a, b listener) int {
+			return cmp.Or(a.ip.Compare(b.ip), cmp.Compare(a.proto, b.proto), cmp.Compare(a.port, b.port))
+		})
+	}
+	for _, key := range sortedListeners(old.rates) {
+		rate := old.rates[key]
+		if next, ok := wanted[key]; !ok || rate != next || old.broken[key] {
+			ch := chainName(key, rate)
 			line("flush chain ip %s %s", table, ch)
 			line("delete chain ip %s %s", table, ch)
 		}
 	}
-	for _, ip := range sortIPs(wanted) {
-		rate := wanted[ip]
-		ch := chainName(ip, rate)
-		if prev, ok := old.rates[ip]; !ok || prev != rate || old.broken[ip] {
+	for _, key := range sortedListeners(wanted) {
+		rate := wanted[key]
+		ch := chainName(key, rate)
+		if prev, ok := old.rates[key]; !ok || prev != rate || old.broken[key] {
 			line("add chain ip %s %s", table, ch)
 			if rate == 0 {
 				line("add rule ip %s %s counter drop", table, ch)
@@ -185,12 +196,12 @@ func (c config) batch(old inventory, wanted rates) string {
 				line("add rule ip %s %s counter return", table, ch)
 			}
 		}
-		line("add element ip %s vips { %s : jump %s }", table, ip, ch)
+		line("add element ip %s vips { %s : jump %s }", table, key, ch)
 	}
 	devices := make([]string, len(c.devices))
 	for i, s := range c.devices {
 		devices[i] = strconv.Quote(s)
 	}
-	line("add rule ip %s pre iifname { %s } ip saddr { %s } ip daddr vmap @vips", table, strings.Join(devices, ", "), strings.Join(c.prefixes, ", "))
+	line("add rule ip %s pre iifname { %s } ip saddr { %s } meta l4proto { tcp, udp, sctp } ip daddr . meta l4proto . th dport vmap @vips", table, strings.Join(devices, ", "), strings.Join(c.prefixes, ", "))
 	return b.String()
 }

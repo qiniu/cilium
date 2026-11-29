@@ -5,7 +5,10 @@ package main
 
 import (
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"regexp"
 	"slices"
@@ -19,7 +22,8 @@ import (
 
 const annotation = "qos.cilium.io/vip-ingress-bandwidth"
 const table = "cilium_vip_qos"
-const owner = "cilium:vip-ingress:v1"
+const legacyOwner = "cilium:vip-ingress:v1"
+const owner = "cilium:vip-ingress:v2"
 
 type config struct {
 	node                     string
@@ -85,7 +89,92 @@ func parseRate(s string) (uint64, error) {
 	return uint64(bits / 8), nil
 }
 
-type rates map[netip.Addr]uint64
+// listener is the frontend tuple as it appears on the wire, before DNAT.
+type listener struct {
+	ip    netip.Addr
+	proto corev1.Protocol
+	port  uint16
+}
+
+func validProtocol(proto corev1.Protocol) bool {
+	return proto == corev1.ProtocolTCP || proto == corev1.ProtocolUDP || proto == corev1.ProtocolSCTP
+}
+func (l listener) String() string {
+	return fmt.Sprintf("%s . %s . %d", l.ip, strings.ToLower(string(l.proto)), l.port)
+}
+
+type rates map[listener]uint64
+
+func portKey(proto corev1.Protocol, port int32) string {
+	return strings.ToLower(string(proto)) + "/" + strconv.Itoa(int(port))
+}
+
+// A scalar is shorthand for a separate bucket on every declared port. An
+// object explicitly selects ports; omitted ports do not acquire a bucket.
+func portRates(value string, ports []corev1.ServicePort, nodes int) (map[string]uint64, error) {
+	known := map[string]bool{}
+	for _, p := range ports {
+		proto := p.Protocol
+		if proto == "" {
+			proto = corev1.ProtocolTCP
+		}
+		known[portKey(proto, p.Port)] = true
+	}
+	out := map[string]uint64{}
+	put := func(key, raw string) error {
+		if !known[key] {
+			return fmt.Errorf("unknown Service port %q", key)
+		}
+		if _, dup := out[key]; dup {
+			return fmt.Errorf("duplicate Service port %q", key)
+		}
+		rate, err := parseRate(raw)
+		if err != nil {
+			return err
+		}
+		if rate < uint64(nodes) {
+			return fmt.Errorf("rate too low to allocate one byte/s per ingress node")
+		}
+		out[key] = rate
+		return nil
+	}
+	if !strings.HasPrefix(strings.TrimSpace(value), "{") {
+		for key := range known {
+			if err := put(key, value); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+	d := json.NewDecoder(strings.NewReader(value))
+	if _, err := d.Token(); err != nil {
+		return nil, err
+	}
+	for d.More() {
+		t, err := d.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := t.(string)
+		if !ok {
+			return nil, fmt.Errorf("expected protocol/port string")
+		}
+		var raw string
+		if err = d.Decode(&raw); err != nil {
+			return nil, err
+		}
+		if err = put(key, raw); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := d.Token(); err != nil {
+		return nil, err
+	}
+	if _, err := d.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("unexpected trailing port configuration")
+	}
+	return out, nil
+}
 
 // An invalid update retains the installed local rate for just the affected
 // published VIP. Do not let one malformed Service block unrelated VIPs.
@@ -97,10 +186,7 @@ func (c config) plan(services []*corev1.Service, installed rates) (rates, []erro
 		if !ok || svc.Spec.Type != corev1.ServiceTypeLoadBalancer {
 			continue
 		}
-		rate, err := parseRate(s)
-		if err == nil && rate < uint64(len(c.nodes)) {
-			err = fmt.Errorf("rate too low to allocate one byte/s per ingress node")
-		}
+		limits, err := portRates(s, svc.Spec.Ports, len(c.nodes))
 		if err != nil {
 			warnings = append(warnings, fmt.Errorf("%s/%s: %w", svc.Namespace, svc.Name, err))
 		}
@@ -110,35 +196,54 @@ func (c config) plan(services []*corev1.Service, installed rates) (rates, []erro
 				warnings = append(warnings, fmt.Errorf("%s/%s: unsupported frontend %q %q: requires a pre-DNAT IPv4 VIP", svc.Namespace, svc.Name, front.IP, front.Hostname))
 				continue
 			}
-			local := c.share(rate)
-			if err != nil {
-				var found bool
-				local, found = installed[ip]
-				if !found {
+			for _, p := range svc.Spec.Ports {
+				proto := p.Protocol
+				if proto == "" {
+					proto = corev1.ProtocolTCP
+				}
+				if !validProtocol(proto) || p.Port < 1 || p.Port > 65535 {
+					warnings = append(warnings, fmt.Errorf("%s/%s: invalid Service listener %s/%d", svc.Namespace, svc.Name, proto, p.Port))
 					continue
 				}
-				if !slices.Contains(c.nodes, c.node) {
-					local = 0
+				key := listener{ip, proto, uint16(p.Port)}
+				rate, configured := limits[portKey(proto, p.Port)]
+				if err == nil && !configured {
+					continue
 				}
-			}
-			if old, found := wanted[ip]; !found || local < old {
-				wanted[ip] = local
+				local := c.share(rate)
+				if err != nil {
+					var found bool
+					local, found = installed[key]
+					if !found {
+						continue
+					}
+					if !slices.Contains(c.nodes, c.node) {
+						local = 0
+					}
+				}
+				if old, found := wanted[key]; !found || local < old {
+					wanted[key] = local
+				}
 			}
 		}
 	}
 	return wanted, warnings
 }
 
-func chainName(ip netip.Addr, rate uint64) string { return fmt.Sprintf("v_%x_%d", ip.AsSlice(), rate) }
-func parseChain(s string) (netip.Addr, uint64, error) {
+func chainName(key listener, rate uint64) string {
+	return fmt.Sprintf("v_%x_%s_%d_%d", key.ip.AsSlice(), strings.ToLower(string(key.proto)), key.port, rate)
+}
+func parseChain(s string) (listener, uint64, error) {
 	parts := strings.Split(s, "_")
-	if len(parts) == 3 && parts[0] == "v" {
+	if len(parts) == 5 && parts[0] == "v" {
 		raw, e := hex.DecodeString(parts[1])
 		ip, ok := netip.AddrFromSlice(raw)
-		n, err := strconv.ParseUint(parts[2], 10, 64)
-		if e == nil && ok && ip.Is4() && err == nil && chainName(ip, n) == s {
-			return ip, n, nil
+		port, pe := strconv.ParseUint(parts[3], 10, 16)
+		n, err := strconv.ParseUint(parts[4], 10, 64)
+		key := listener{ip, corev1.Protocol(strings.ToUpper(parts[2])), uint16(port)}
+		if e == nil && ok && ip.Is4() && validProtocol(key.proto) && pe == nil && port != 0 && err == nil && chainName(key, n) == s {
+			return key, n, nil
 		}
 	}
-	return netip.Addr{}, 0, fmt.Errorf("unexpected chain %q in reserved table", s)
+	return listener{}, 0, fmt.Errorf("unexpected chain %q in reserved table", s)
 }
