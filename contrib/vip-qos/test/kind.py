@@ -77,6 +77,10 @@ def pod(name, node):
     run(p + ["wait", "--for=condition=Ready", "pod/" + name, "--timeout=90s"])
 
 
+# Keep the two Service budgets tenfold apart in each update window. Each
+# client must continue to offer more than its share of the doubled budget.
+a_base, b_base = 100, 10
+offered_per_client = {"a": 125, "b": 20, "free": 20}
 ports = {"a": [18080, 18083], "b": [18081], "free": [18082]}
 ids = {}
 
@@ -212,7 +216,7 @@ def phase(cases, backs):
     # Leave room to observe informer reconciliation plus a warmup to drain
     # the fresh byte buckets. Never measure stale or unconverged state.
     windows = [
-        (tag, start + 4 + i * (duration + 18)) for i, (tag, _, _) in enumerate(cases)
+        (tag, start + 6 + i * (duration + 18)) for i, (tag, _, _) in enumerate(cases)
     ]
     schedule = json.dumps(windows)
     send_timeout = windows[-1][1] - start + duration + 30
@@ -236,7 +240,7 @@ def phase(cases, backs):
                     vips[v],
                     str(ports[v][i % len(ports[v])]),
                     v + str(i),
-                    "20",
+                    str(offered_per_client[v]),
                     str(start),
                     str(duration),
                     schedule,
@@ -253,8 +257,8 @@ def phase(cases, backs):
                     "python",
                     "/probe/traffic.py",
                     "send",
-                    vips["a"],
-                    str(ports["a"][0]),
+                    vips["b"],
+                    str(ports["b"][0]),
                     "i",
                     "18",
                     str(start),
@@ -280,12 +284,12 @@ def phase(cases, backs):
                         ]
                     )
                 while not converged(cap):
-                    if time.time() >= begin - 4:
+                    if time.time() >= begin - 6:
                         raise RuntimeError(
                             f"{tag}: Service buckets did not converge before warmup"
                         )
                     time.sleep(0.25)
-                if time.time() > begin - 4:
+                if time.time() > begin - 6:
                     raise RuntimeError(f"{tag}: insufficient warmup after update")
             time.sleep(max(0, begin - time.time()))
             before = sample(cap)
@@ -332,7 +336,7 @@ def verify_window(tag, cap, received, before, after):
         assert all(
             any(s.get(tag + v + str(i), 0) for s in received) for i in range(2)
         ), "missing client"
-        expected = limit or 40
+        expected = limit or len(clients) * offered_per_client[v]
         assert 0.90 * expected <= rate <= 1.05 * expected, (tag, v, rate, expected)
         if limit:
             total = 0
@@ -379,8 +383,8 @@ try:
     )
     pod("one", nodes[0])
     pod("internal", nodes[1])
-    ip = svc("a", 10)
-    vips = {"a": ip, "b": svc("b", 15, ip), "free": svc("free", 0, ip)}
+    ip = svc("a", a_base)
+    vips = {"a": ip, "b": svc("b", b_base, ip), "free": svc("free", 0, ip)}
     assert set(vips.values()) == {
         ip
     }, "all Services must publish the same actual LB address"
@@ -401,10 +405,15 @@ try:
             for ip in set(vips.values()):
                 run(["docker", "exec", c, "ip", "route", "add", ip + "/32", "via", hop])
                 routes.append((c, ip))
-    phase([("one", 10, 15)], ["one"])
+    phase([("one", a_base, b_base)], ["one"])
     pod("two", nodes[1])
     phase(
-        [("baseline", 10, 15), ("double", 20, 30), ("restored", 10, 15)], ["one", "two"]
+        [
+            ("baseline", a_base, b_base),
+            ("double", 2 * a_base, 2 * b_base),
+            ("restored", a_base, b_base),
+        ],
+        ["one", "two"],
     )
     run(
         p
@@ -413,12 +422,12 @@ try:
             "svc",
             "a",
             "--overwrite",
-            "qos.cilium.io/vip-ingress-bandwidth=20M",
+            f"qos.cilium.io/vip-ingress-bandwidth={2 * a_base}M",
         ]
     )
-    phase([("updated", 20, 15)], ["one", "two"])
+    phase([("updated", 2 * a_base, b_base)], ["one", "two"])
     run(p + ["annotate", "svc", "a", "qos.cilium.io/vip-ingress-bandwidth-"])
-    phase([("removed", 0, 15)], ["one", "two"])
+    phase([("removed", 0, b_base)], ["one", "two"])
     print("VIP_QOS_PASS", mode, flush=True)
 finally:
     for c, ip in routes:
