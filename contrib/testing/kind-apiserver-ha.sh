@@ -59,18 +59,25 @@ instance_down(){ local ids; ids=$(containers "$1") && [[ -z $ids ]]; }
 # Use a fresh Service, not a cached health/status response, to verify that
 # every agent can observe a Kubernetes write while one server is really down.
 observed(){
-    local agent
-    for agent in "${agents[@]}"; do
-        if ! timeout 10s "${k[@]}" --server="$peer" --request-timeout=8s exec "$agent" -c cilium-agent -- cilium-dbg service list -o json |
+    local node cid
+    for node in "${agent_nodes[@]}"; do
+        # Query the agent locally. kubectl exec also tests kubelet webhook
+        # authorization, which can depend on the very API we took down.
+        cid=$(node_exec "$node" crictl ps -q --label io.kubernetes.container.name=cilium-agent --label io.kubernetes.pod.namespace=kube-system) || return 1
+        if [[ ! $cid =~ ^[[:xdigit:]]+$ ]]; then log "no unique running agent on $node"; return 1; fi
+        if ! node_exec "$node" crictl exec "$cid" cilium-dbg service list -o json |
             jq -e --argjson ips "$ips" '[.[].status.realized."frontend-address".ip] as $seen | all($ips[]; . as $ip | $seen | index($ip)!=null)' >/dev/null; then
-            log "$agent has not observed $marker ($ips) via surviving API yet"; return 1
+            log "agent on $node has not observed $marker ($ips) yet"; return 1
         fi
     done
 }
-agent_names=$("${k[@]}" --request-timeout=10s get pods -l k8s-app=cilium -o json | jq -er '[.items[]|select(.metadata.deletionTimestamp==null)|.metadata.name] | select(length>0) | .[]')
-mapfile -t agents <<< "$agent_names"
+node_names=$("${k[@]}" --request-timeout=10s get pods -l k8s-app=cilium -o json | jq -er '[.items[]|select(.metadata.deletionTimestamp==null)|.spec.nodeName] | unique | select(length>0) | .[]')
+mapfile -t agent_nodes <<< "$node_names"
+for node in "${agent_nodes[@]}"; do
+    [[ $(docker inspect -f '{{index .Config.Labels "io.x-k8s.kind.cluster"}}' "$node") == "$cluster" ]]
+done
 expected=$("${k[@]}" --request-timeout=10s get ds cilium -o jsonpath='{.status.desiredNumberScheduled}')
-[[ ${#agents[@]} == "$expected" ]]
+[[ ${#agent_nodes[@]} == "$expected" ]]
 for i in 0 1; do
     target=${nodes[i]}; peer=${urls[1-i]}
     wait_for 30 "target ${urls[i]} ready" api_ready "${urls[i]}"
@@ -93,7 +100,7 @@ EOF
     )
     marker=$(jq -er .metadata.name <<< "$service"); markers+=("$marker")
     ips=$(jq -ec '.spec.clusterIPs|select(length>0)' <<< "$service")
-    wait_for 90 "all ${#agents[@]} agents observe $marker $ips while $target is down" observed
+    wait_for 90 "all ${#agent_nodes[@]} agents observe $marker $ips while $target is down" observed
     instance_down "$target"
     restore
     wait_for 90 "restored ${urls[i]} ready before proceeding" api_ready "${urls[i]}"
