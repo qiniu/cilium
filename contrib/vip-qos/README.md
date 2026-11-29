@@ -51,7 +51,15 @@ On first sync an owned v1 (per IP) or v2 (per listener) table is atomically repl
 ## Verification
 
 - `PRIVILEGED_TESTS=1 go test -count=1 -v ./contrib/vip-qos`: Service ownership, listener/protocol discovery, ambiguous tuples, invalid values, real nft transactions/rollback, port changes retaining the bucket, migration, and same-port TCP/UDP isolation.
-- `test/kind.py`: three real MetalLB `Cluster` Services publish the **same VIP**. Two clients upload concurrently to A's **two different ports** (UDP/18080 and UDP/18083, **10M total**); B's UDP/18081 has **15M independently**, and unannotated UDP/18082 remains uncapped. All ports DNAT to the same targetPort 9000. Test 1 and 2 live backends, change only A to 20M, remove A's annotation, and keep internal uploads flowing to A. Assert receiver bytes and per-Service kernel counters. L2 mode uses the advertised address with no route changes. Multi mode deliberately steers two clients to different ingress nodes to verify budget sharing, not BGP convergence.
+- `test/kind.py`: three real MetalLB `Cluster` Services publish the **same VIP**. Two clients upload concurrently to A's **two different ports** (UDP/18080 and UDP/18083, **10M total**); B's UDP/18081 has **15M independently**, and unannotated UDP/18082 remains uncapped. All ports DNAT to the same targetPort 9000. After the one-backend baseline, use two live backends and keep the same seven UDP senders and sockets running through three cases:
+
+  | Window | A, both ports combined | B | Unannotated / internal controls |
+  | --- | ---: | ---: | --- |
+  | Baseline | 10 Mbps | 15 Mbps | 40 / 18 Mbps offered |
+  | Hot update ×2 | 20 Mbps | 30 Mbps | unchanged |
+  | Restore original | 10 Mbps | 15 Mbps | unchanged |
+
+  Update only the two Service annotations; do not recreate Services or backends. Wait for all ingress nodes to show the intended local shares and allow fresh token buckets to settle before each measurement. Each window has its own payload tags and kernel counter deltas. Both external clients and both backends must deliver data, and the per-Service sum must meet the configured rate. The separate A-only rate-change and annotation-removal cases still check isolation from B. L2 mode uses the advertised address with no route changes. Multi mode deliberately steers two clients to different ingress nodes to verify budget sharing, not BGP convergence.
 - `test/tcp.sh`: TCP upload to a real VIP is policed, while its response body is not. These disposable fixtures create LoadBalancer Services (possibly billable).
 
 Use two kind nodes named `<CLUSTER>-worker` and `<CLUSTER>-control-plane`, a working L4 LB controller supporting MetalLB shared-IP annotations and a free shareable IPv4 VIP. For L2 use the worker as the single announcer/budget participant. Preload `python:3.13-slim` in Docker and both nodes, and an iperf3 image for TCP. Create two external Docker clients on `kind` with `ip`, iperf3 and `NET_ADMIN` for the multipath fixture; include their IPs in `EXTERNAL_CIDRS`. No backend Pod annotations are required.

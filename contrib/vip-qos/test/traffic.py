@@ -31,29 +31,37 @@ def server():
             last = time.monotonic()
 
 
-def send(vip, port, tag, mbps, start, duration):
+def send(vip, port, flow, mbps, start, duration, schedule):
     # Multiple source ports allow kube-proxy to select more than one backend.
     sockets = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(16)]
-    pkt = ("vq:" + tag).encode().ljust(1200, b"\0")
-    outside = ("vq:other-" + tag).encode().ljust(1200, b"\0")
+
+    def packet(tag):
+        return ("vq:" + tag + flow).encode().ljust(1200, b"\0")
+
+    outside = packet("other-")
+    windows = [(begin, packet(tag)) for tag, begin in json.loads(schedule)]
     start = float(start)
     duration = float(duration)
-    interval = 8 * len(pkt) / (float(mbps) * 1e6)
+    interval = 8 * len(outside) / (float(mbps) * 1e6)
     if time.time() >= start:
         raise ValueError("client missed start barrier")
     time.sleep(start - time.time())
     t = time.monotonic()
     sent = 0
     # Drain initial burst and keep sending past the final kernel sample.
-    while time.monotonic() - t < duration + 6:
-        data = pkt if start + 3 <= time.time() < start + 3 + duration else outside
+    end = windows[-1][0] + duration + 3
+    while time.monotonic() - t < end - start:
+        now = time.time()
+        data = next(
+            (pkt for begin, pkt in windows if begin <= now < begin + duration), outside
+        )
         for _ in range(4):
             sockets[sent % len(sockets)].sendto(data, (vip, int(port)))
             sent += 1
         delay = t + sent * interval - time.monotonic()
         if delay > 0:
             time.sleep(delay)
-    print(tag, "offered Mbps", sent * len(pkt) * 8 / (duration + 6) / 1e6)
+    print(flow, "offered Mbps", sent * len(outside) * 8 / (time.monotonic() - t) / 1e6)
 
 
 if sys.argv[1] == "server":

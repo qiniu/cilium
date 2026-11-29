@@ -30,8 +30,8 @@ out = Path(tempfile.mkdtemp())
 print("artifacts", out, flush=True)
 
 
-def run(cmd, data=None):
-    return sp.check_output(cmd, input=data, text=True, timeout=180).strip()
+def run(cmd, data=None, timeout=180):
+    return sp.check_output(cmd, input=data, text=True, timeout=timeout).strip()
 
 
 def obj(cmd):
@@ -157,31 +157,27 @@ def stats(node, service, cap):
     return d
 
 
-def phase(tag, a_cap, backs):
-    cap = {"a": a_cap, "b": 15, "free": 0}
-    active = [v for v in cap if cap[v]]
+def converged(cap):
+    try:
+        for n in nodes:
+            names = {x["chain"]["name"] for x in view(n) if "chain" in x}
+            for svc, limit in cap.items():
+                actual = {name for name in names if name.startswith(chain(svc, 0)[:-1])}
+                local = limit * 125000 // len(members) if n in members else 0
+                if actual != ({chain(svc, local)} if limit else set()):
+                    return False
+        return True
+    except sp.CalledProcessError:
+        return False
 
-    def converged():
-        try:
-            return all(
-                "drop" in stats(n, v, cap[v]) for n in nodes for v in active
-            ) and (
-                a_cap
-                or all(
-                    not any(
-                        x.get("chain", {})
-                        .get("name", "")
-                        .startswith(chain("a", 0)[:-1])
-                        for x in view(n)
-                    )
-                    for n in nodes
-                )
-            )
-        except sp.CalledProcessError:
-            return False
 
-    wait(converged, "controller-installed VIP buckets")
-    for v in cap:
+def phase(cases, backs):
+    # Each tuple is (window tag, aggregate A cap, independent B cap).
+    # A and B have stable UIDs. Never patch selectors or restart senders
+    # between windows. Unannotated C and internal traffic stay as controls.
+    caps = {tag: {"a": a, "b": b, "free": 0} for tag, a, b in cases}
+    wait(lambda: converged(caps[cases[0][0]]), "controller-installed Service buckets")
+    for v in vips:
         wait(
             lambda: sum(
                 len([e for e in s["endpoints"] if e["conditions"].get("ready")])
@@ -201,19 +197,29 @@ def phase(tag, a_cap, backs):
             "ready backends",
         )
 
-    def sample():
+    def sample(cap):
         data = {}
         for n in nodes:
-            for v in active:
+            for v in cap:
+                if not cap[v]:
+                    continue
                 t = time.monotonic()
                 counters = stats(n, v, cap[v])
                 data[n, v] = (counters, (t + time.monotonic()) / 2)
         return data
 
-    start = time.time() + 4
+    start = time.time() + 5
+    # Leave room to observe informer reconciliation plus a warmup to drain
+    # the fresh byte buckets. Never measure stale or unconverged state.
+    windows = [
+        (tag, start + 4 + i * (duration + 18)) for i, (tag, _, _) in enumerate(cases)
+    ]
+    schedule = json.dumps(windows)
+    send_timeout = windows[-1][1] - start + duration + 30
+    snapshots = {}
     jobs = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
-        for v in cap:
+        for v in vips:
             for i, client in enumerate(clients):
                 cmd = [
                     "docker",
@@ -229,12 +235,13 @@ def phase(tag, a_cap, backs):
                     "send",
                     vips[v],
                     str(ports[v][i % len(ports[v])]),
-                    tag + v + str(i),
+                    v + str(i),
                     "20",
                     str(start),
                     str(duration),
+                    schedule,
                 ]
-                jobs.append(pool.submit(run, cmd, script.read_text()))
+                jobs.append(pool.submit(run, cmd, script.read_text(), send_timeout))
         jobs.append(
             pool.submit(
                 run,
@@ -248,21 +255,52 @@ def phase(tag, a_cap, backs):
                     "send",
                     vips["a"],
                     str(ports["a"][0]),
-                    tag + "i",
+                    "i",
                     "18",
                     str(start),
                     str(duration),
+                    schedule,
                 ],
+                None,
+                send_timeout,
             )
         )
-        time.sleep(max(0, start + 3 - time.time()))
-        before = sample()
-        time.sleep(max(0, start + 3 + duration - time.time()))
-        after = sample()
+        for i, (tag, begin) in enumerate(windows):
+            cap = caps[tag]
+            if i:
+                for svc in ("a", "b"):
+                    run(
+                        p
+                        + [
+                            "annotate",
+                            "svc",
+                            svc,
+                            "--overwrite",
+                            f"qos.cilium.io/vip-ingress-bandwidth={cap[svc]}M",
+                        ]
+                    )
+                while not converged(cap):
+                    if time.time() >= begin - 4:
+                        raise RuntimeError(
+                            f"{tag}: Service buckets did not converge before warmup"
+                        )
+                    time.sleep(0.25)
+                if time.time() > begin - 4:
+                    raise RuntimeError(f"{tag}: insufficient warmup after update")
+            time.sleep(max(0, begin - time.time()))
+            before = sample(cap)
+            time.sleep(max(0, begin + duration - time.time()))
+            snapshots[tag] = before, sample(cap)
         for j in jobs:
             print(j.result(), flush=True)
     time.sleep(0.6)
     received = [obj(p + ["exec", b, "--", "cat", "/tmp/vip-stats"]) for b in backs]
+    for tag, _, _ in cases:
+        verify_window(tag, caps[tag], received, *snapshots[tag])
+
+
+def verify_window(tag, cap, received, before, after):
+    active = [v for v in cap if cap[v]]
     (out / (tag + ".json")).write_text(json.dumps(received))
     (out / (tag + "-kernel.json")).write_text(
         json.dumps(
@@ -363,9 +401,11 @@ try:
             for ip in set(vips.values()):
                 run(["docker", "exec", c, "ip", "route", "add", ip + "/32", "via", hop])
                 routes.append((c, ip))
-    phase("one", 10, ["one"])
+    phase([("one", 10, 15)], ["one"])
     pod("two", nodes[1])
-    phase("two", 10, ["one", "two"])
+    phase(
+        [("baseline", 10, 15), ("double", 20, 30), ("restored", 10, 15)], ["one", "two"]
+    )
     run(
         p
         + [
@@ -376,9 +416,9 @@ try:
             "qos.cilium.io/vip-ingress-bandwidth=20M",
         ]
     )
-    phase("updated", 20, ["one", "two"])
+    phase([("updated", 20, 15)], ["one", "two"])
     run(p + ["annotate", "svc", "a", "qos.cilium.io/vip-ingress-bandwidth-"])
-    phase("removed", 0, ["one", "two"])
+    phase([("removed", 0, 15)], ["one", "two"])
     print("VIP_QOS_PASS", mode, flush=True)
 finally:
     for c, ip in routes:
