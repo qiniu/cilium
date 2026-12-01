@@ -65,8 +65,12 @@ observed(){
         # authorization, which can depend on the very API we took down.
         cid=$(node_exec "$node" crictl ps -q --label io.kubernetes.container.name=cilium-agent --label io.kubernetes.pod.namespace=kube-system) || return 1
         if [[ ! $cid =~ ^[[:xdigit:]]+$ ]]; then log "no unique running agent on $node"; return 1; fi
+        # Match this round's Service by name: a reused ClusterIP may still be
+        # listed under an old one.
         if ! node_exec "$node" crictl exec "$cid" cilium-dbg service list -o json |
-            jq -e --argjson ips "$ips" '[.[].status.realized."frontend-address".ip] as $seen | all($ips[]; . as $ip | $seen | index($ip)!=null)' >/dev/null; then
+            jq -e --argjson ips "$ips" --arg ns "$ns" --arg name "$marker" '
+                [.[].status.realized | select(.flags.namespace==$ns and .flags.name==$name) | ."frontend-address".ip] as $seen |
+                all($ips[]; . as $ip | $seen | index($ip)!=null)' >/dev/null; then
             log "agent on $node has not observed $marker ($ips) yet"; return 1
         fi
     done
@@ -93,13 +97,13 @@ kind: Service
 metadata:
   generateName: ci-apiserver-ha-
 spec:
-  ipFamilyPolicy: PreferDualStack
+  ipFamilyPolicy: RequireDualStack
   selector: {k8s-app: kube-dns}
   ports: [{name: dns, port: 53, protocol: UDP, targetPort: 53}]
 EOF
     )
     marker=$(jq -er .metadata.name <<< "$service"); markers+=("$marker")
-    ips=$(jq -ec '.spec.clusterIPs|select(length>0)' <<< "$service")
+    ips=$(jq -ec '.spec.clusterIPs|select(length==2)' <<< "$service")
     wait_for 90 "all ${#agent_nodes[@]} agents observe $marker $ips while $target is down" observed
     instance_down "$target"
     restore
