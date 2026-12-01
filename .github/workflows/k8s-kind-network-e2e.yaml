@@ -261,34 +261,15 @@ jobs:
 
       # Sequentially kill kube-apiserver pods to verify cilium agent pods fail over to an active instance.
       - name: Test kube-apiserver high availability
-        timeout-minutes: 10
+        # Each of the two rounds may wait up to 300s.
+        timeout-minutes: 12
+        run: bash contrib/testing/kind-apiserver-ha.sh "${cluster_name}"
+
+      - name: Check Cilium health after both kube-apiservers recovered
+        timeout-minutes: 6
         run: |
-          PORT=6443
-          NAMESPACE="kube-system"
-          # Get kube-apiserver pods.
-          declare -A pods
-          entries=$(kubectl -n "$NAMESPACE" get pods -l component=kube-apiserver -o json | jq -r '.items[] | "\(.metadata.name) \(.status.podIP)"')
-          while read -r pod ip; do
-            pods["$pod"]="$ip"
-            done <<< "$entries"
-          for pod in "${!pods[@]}"; do
-            echo "$pod => ${pods[$pod]}"
-          done
-          # Sequentially delete kube-apiserver pods by connecting via an active kube-apiserver instance.
-          for pod in "${!pods[@]}"; do
-            # Find an active kube-apiserver pod
-            for active_pod in "${!pods[@]}"; do
-              if [[ "$active_pod" != "$pod" ]]; then
-                active_ip="${pods[$active_pod]}"
-                break
-              fi
-            done
-            echo "Deleting $pod"
-            kubectl -n "$NAMESPACE" --server "https://${active_ip}:${PORT}" delete pod "$pod"
-            sleep 120
-          done
-          cilium status --wait --wait-duration=5m
-          kubectl get pods -n kube-system
+          timeout 310s cilium status --wait --wait-duration=5m
+          kubectl --request-timeout=10s get pods -n kube-system
 
       - name: Gather metrics
         uses: ./.github/actions/gather-metrics
