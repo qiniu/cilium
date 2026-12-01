@@ -23,10 +23,10 @@ type Policy struct {
 func ParsePolicy(annotations map[string]string) (Policy, error) {
 	var p Policy
 	for _, d := range []struct {
-		name   string
-		limits **Limits
-	}{{"ingress", &p.Ingress}, {"egress", &p.Egress}} {
-		ns := "qos.cilium.io/north-south-" + d.name + "-bandwidth"
+		name, ns string
+		limits   **Limits
+	}{{"ingress", NorthSouthIngressBandwidth, &p.Ingress}, {"egress", NorthSouthEgressBandwidth, &p.Egress}} {
+		ns := d.ns
 		if _, override := annotations[ns]; !override {
 			continue
 		}

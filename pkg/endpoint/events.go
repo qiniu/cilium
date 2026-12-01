@@ -159,10 +159,8 @@ func (ev *EndpointNoTrackEvent) Handle(res chan any) {
 // EndpointPolicyBandwidthEvent contains all fields necessary to update
 // the Pod's bandwidth policy.
 type EndpointPolicyBandwidthEvent struct {
-	ep               *Endpoint
-	bandwidthEgress  string
-	bandwidthIngress string
-	priority         string
+	ep          *Endpoint
+	annotations map[string]string
 }
 
 // Handle handles the policy bandwidth update.
@@ -189,23 +187,24 @@ func (ev *EndpointPolicyBandwidthEvent) Handle(res chan any) {
 		e.unlock()
 	}()
 
+	bandwidthEgress, bandwidthIngress, priority := ev.annotations[bandwidth.EgressBandwidth], ev.annotations[bandwidth.IngressBandwidth], ev.annotations[bandwidth.Priority]
 	bwmUpdateNeeded := false
 	var err error
-	if ev.bandwidthEgress != "" {
-		bps, err = bandwidth.GetBytesPerSec(ev.bandwidthEgress)
+	if bandwidthEgress != "" {
+		bps, err = bandwidth.GetBytesPerSec(bandwidthEgress)
 	}
 	if err != nil {
 		e.getLogger().Debug(
 			"failed to parse bandwidth limit",
-			logfields.BandwidthLimit, ev.bandwidthEgress,
+			logfields.BandwidthLimit, bandwidthEgress,
 			logfields.Error, err,
 		)
 	} else {
 		bwmUpdateNeeded = true
 	}
-	if ev.priority != "" {
-		ev.priority = strings.ReplaceAll(ev.priority, "-", "")
-		switch strings.ToLower(ev.priority) {
+	if priority != "" {
+		priority = strings.ReplaceAll(priority, "-", "")
+		switch strings.ToLower(priority) {
 		case "besteffort":
 			prio = bandwidth.BestEffortQoSDefaultPriority
 		case "burstable":
@@ -214,11 +213,11 @@ func (ev *EndpointPolicyBandwidthEvent) Handle(res chan any) {
 			prio = bandwidth.GuaranteedQoSDefaultPriority
 		default:
 			// Also support explicitly setting priority values.
-			prio, err = strconv.ParseUint(ev.priority, 10, 32)
+			prio, err = strconv.ParseUint(priority, 10, 32)
 			if err != nil {
 				e.getLogger().Debug(
 					"failed to parse priority value",
-					logfields.Priority, ev.priority,
+					logfields.Priority, priority,
 					logfields.Error, err,
 				)
 			} else {
@@ -229,7 +228,7 @@ func (ev *EndpointPolicyBandwidthEvent) Handle(res chan any) {
 	if err != nil {
 		e.getLogger().Debug(
 			"failed to parse priority value limit",
-			logfields.Priority, ev.priority,
+			logfields.Priority, priority,
 			logfields.Error, err,
 		)
 	} else {
@@ -263,8 +262,8 @@ func (ev *EndpointPolicyBandwidthEvent) Handle(res chan any) {
 	)
 	e.bps = bps
 
-	if ev.bandwidthIngress != "" {
-		ingressBps, err = bandwidth.GetBytesPerSec(ev.bandwidthIngress)
+	if bandwidthIngress != "" {
+		ingressBps, err = bandwidth.GetBytesPerSec(bandwidthIngress)
 		if err != nil {
 			res <- &EndpointRegenerationResult{
 				err: err,
@@ -292,9 +291,12 @@ func (ev *EndpointPolicyBandwidthEvent) Handle(res chan any) {
 		ev.ep.bandwidthManager.DeleteIngressBandwidthLimit(e.ID, e.ifName)
 	}
 
-	res <- &EndpointRegenerationResult{
-		err: nil,
-	}
+	// Keep the legacy direction totals available during staging and when a
+	// requested class policy is invalid or cannot be installed.
+	// shortcut: no retry, external traffic then uses the direction total
+	// until the next annotation change or restart; add one if failures
+	// turn out to be transient in practice.
+	res <- &EndpointRegenerationResult{err: e.bandwidthManager.UpdateClassBandwidth(e.ID, e.ifName, ev.annotations)}
 }
 
 // InitEventQueue initializes the endpoint's event queue. Note that this

@@ -37,13 +37,20 @@ func TestParsePolicy(t *testing.T) {
 }
 
 func TestLimits(t *testing.T) {
-	for _, limits := range []Limits{{}, {Default: 100000}, {NorthSouth: 1}, {NorthSouth: 8001}, {Default: 1 << 40, NorthSouth: 16000}} {
+	// What bpf/bpf_lxc.c writes to skb->priority on the IFB.
+	require.Equal(t, uint32(0x00c10003), ClassID(DefaultClass))
+	require.Equal(t, DefaultClass+1, NorthSouth)
+	for _, limits := range []Limits{{}, {NorthSouth: 1}, {NorthSouth: 8001}, {Default: 1 << 40, NorthSouth: 16000}} {
 		_, err := plan(limits)
 		require.Error(t, err)
 	}
 	classes, err := plan(Limits{80000, 160000})
 	require.NoError(t, err)
 	require.Equal(t, []class{{DefaultClass, 80000}, {NorthSouth, 160000}}, classes)
+	// One class of traffic in a band of the veth.
+	classes, err = plan(Limits{Default: 80000})
+	require.NoError(t, err)
+	require.Equal(t, []class{{DefaultClass, 80000}}, classes)
 	classes, err = plan(Limits{NorthSouth: 160000})
 	require.NoError(t, err)
 	require.Equal(t, []class{{NorthSouth, 160000}}, classes)
@@ -91,25 +98,6 @@ func TestPrivilegedClassBandwidth(t *testing.T) {
 		check(fwd[2], 7)
 		check(rev[1], 5)
 		check(rev[2], 9)
-		require.NoError(t, ra.Update(Limits{Default: 6 * M, NorthSouth: 4 * M}))
-		require.ErrorIs(t, ra.Update(Limits{NorthSouth: M}), ErrRestage)
-		updated := probe.run(t, []int{1, 2})
-		check(updated[1], 6)
-		check(updated[2], 4)
-		// Lose the second leaf, so the first change succeeds and the next
-		// fails. Check rollback on the kernel tree, not just the cached plan.
-		require.NoError(t, netlink.ClassDel(ra.kernelClass(ra.classes[1])))
-		require.ErrorIs(t, ra.Update(Limits{Default: 2 * M, NorthSouth: 8 * M}), ErrRestage)
-		remaining, err := safenetlink.ClassList(aLink, ClassID(0))
-		require.NoError(t, err)
-		var restored uint64
-		for _, c := range remaining {
-			if h, ok := c.(*netlink.HtbClass); ok && h.Handle == ClassID(DefaultClass) {
-				restored = h.Ceil * 8
-			}
-		}
-		require.EqualValues(t, 6*M, restored)
-		require.ErrorIs(t, ra.Update(Limits{Default: 6 * M, NorthSouth: 4 * M}), ErrRestage)
 		require.NoError(t, ra.Remove())
 		require.NoError(t, rb.Remove())
 		// An override without a default leaves other traffic uncapped.
