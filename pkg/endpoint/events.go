@@ -190,6 +190,16 @@ func (ev *EndpointPolicyBandwidthEvent) Handle(res chan any) {
 	bandwidthEgress, bandwidthIngress, priority := ev.annotations[bandwidth.EgressBandwidth], ev.annotations[bandwidth.IngressBandwidth], ev.annotations[bandwidth.Priority]
 	bwmUpdateNeeded := false
 	var err error
+	// Last, so that the legacy direction totals stay available during
+	// staging and when a class policy is invalid or cannot be installed.
+	// Deferred: a value the aggregate path rejects must not keep the
+	// north-south overrides of the same snapshot from being applied.
+	// shortcut: no retry, external traffic then uses the direction total
+	// until the next annotation change or restart; add one if failures
+	// turn out to be transient in practice.
+	defer func() {
+		res <- &EndpointRegenerationResult{err: errors.Join(err, e.bandwidthManager.UpdateClassBandwidth(e.ID, e.ifName, ev.annotations))}
+	}()
 	if bandwidthEgress != "" {
 		bps, err = bandwidth.GetBytesPerSec(bandwidthEgress)
 	}
@@ -241,9 +251,6 @@ func (ev *EndpointPolicyBandwidthEvent) Handle(res chan any) {
 		ev.ep.bandwidthManager.DeleteBandwidthLimit(e.ID)
 	}
 	if err != nil {
-		res <- &EndpointRegenerationResult{
-			err: err,
-		}
 		return
 	}
 
@@ -265,9 +272,6 @@ func (ev *EndpointPolicyBandwidthEvent) Handle(res chan any) {
 	if bandwidthIngress != "" {
 		ingressBps, err = bandwidth.GetBytesPerSec(bandwidthIngress)
 		if err != nil {
-			res <- &EndpointRegenerationResult{
-				err: err,
-			}
 			return
 		}
 		ev.ep.bandwidthManager.UpdateIngressBandwidthLimit(e.ID, e.ifName, ingressBps)
@@ -291,12 +295,6 @@ func (ev *EndpointPolicyBandwidthEvent) Handle(res chan any) {
 		ev.ep.bandwidthManager.DeleteIngressBandwidthLimit(e.ID, e.ifName)
 	}
 
-	// Keep the legacy direction totals available during staging and when a
-	// requested class policy is invalid or cannot be installed.
-	// shortcut: no retry, external traffic then uses the direction total
-	// until the next annotation change or restart; add one if failures
-	// turn out to be transient in practice.
-	res <- &EndpointRegenerationResult{err: e.bandwidthManager.UpdateClassBandwidth(e.ID, e.ifName, ev.annotations)}
 }
 
 // InitEventQueue initializes the endpoint's event queue. Note that this

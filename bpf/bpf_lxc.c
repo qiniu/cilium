@@ -695,11 +695,13 @@ struct qos_link_key {
 /* One publication switches both directions: the egress IFB ifindex and
  * the handle of the first of a pair of fully populated PRIO bands on the
  * host-side veth. The first band takes the default class, the next one
- * north-south. On the IFB these are two classes of one HTB:
- * QOS_EGRESS_CLASS is classtree.ClassID(classtree.DefaultClass) of the
- * agent, and the north-south class the one after it.
+ * north-south. On the IFB these are two classes of one HTB, the agent's
+ * classtree.ClassID() of classtree.DefaultClass and classtree.NorthSouth.
+ * The priority stays on the packet after the IFB: its low four bits, by
+ * which the qdiscs of the node's devices select a band, are zero.
  */
-#define QOS_EGRESS_CLASS 0x00c10003
+#define QOS_EGRESS_CLASS 0x00c10010
+#define QOS_EGRESS_NORTH_SOUTH 0x00c10020
 struct qos_links {
 	__u32 out;
 	__u32 in;
@@ -840,8 +842,8 @@ bwm_chained_egress(struct __ctx_buff *ctx __maybe_unused, __be16 proto __maybe_u
 	 */
 	ifindex = qos_class_target(ctx, false);
 	if (ifindex)
-		ctx->priority = QOS_EGRESS_CLASS +
-			qos_north_south(ctx, proto, false, dst_sec_identity);
+		ctx->priority = qos_north_south(ctx, proto, false, dst_sec_identity) ?
+				QOS_EGRESS_NORTH_SOUTH : QOS_EGRESS_CLASS;
 #endif
 	if (!ifindex) {
 		ret = edt_sched_departure_aggregate(ctx, proto, LXC_ID, DIRECTION_EGRESS, true,

@@ -51,8 +51,10 @@ func TestParsePolicy(t *testing.T) {
 
 func TestLimits(t *testing.T) {
 	// What bpf/bpf_lxc.c writes to skb->priority on the IFB.
-	require.Equal(t, uint32(0x00c10003), ClassID(DefaultClass))
-	require.Equal(t, DefaultClass+1, NorthSouth)
+	require.Equal(t, uint32(0x00c10010), ClassID(DefaultClass))
+	require.Equal(t, uint32(0x00c10020), ClassID(NorthSouth))
+	// TC_PRIO_MAX: what the qdiscs after the IFB select a band by.
+	require.Zero(t, (DefaultClass|NorthSouth)&0xf)
 	for _, limits := range []Limits{{}, {NorthSouth: 1}, {NorthSouth: 8001}, {Default: 1 << 40, NorthSouth: 16000}} {
 		_, err := plan(limits)
 		require.Error(t, err)

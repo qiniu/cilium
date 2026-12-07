@@ -10,13 +10,13 @@ owned_ifb(){ docker exec "$worker" ip -j link | jq -er --arg owner "$owner" '[.[
 peer=$(docker inspect -f '{{(index .NetworkSettings.Networks "kind").IPAddress}}' "$EXTERNAL")
 measure_external(){ "${p[@]}" exec limited -- iperf3 -c "$peer" --connect-timeout 4000 -t 6 -J >"$dir/$1.json"; }
 ifb=$(owned_ifb)
-docker exec "$worker" tc class change dev "$ifb" parent c1: classid c1:4 htb rate 2mbit ceil 20mbit
+docker exec "$worker" tc class change dev "$ifb" parent c1: classid c1:20 htb rate 2mbit ceil 20mbit
 measure_external drift
 jq -e '.end.sum_received.bits_per_second/1e6 | select(. >= 1.7 and . <= 2.1)' "$dir/drift.json"
 # Notify the watcher without changing the desired numeric bandwidth.
 "${p[@]}" annotate pod limited --overwrite qos.cilium.io/north-south-egress-bandwidth=20000k
 deadline=$((SECONDS+20))
-until repaired=$(owned_ifb) && docker exec "$worker" tc -j class show dev "$repaired" | jq -e 'any(.[]; .handle=="c1:4" and .rate==2500000 and .ceil==2500000)' >/dev/null; do
+until repaired=$(owned_ifb) && docker exec "$worker" tc -j class show dev "$repaired" | jq -e 'any(.[]; .handle=="c1:20" and .rate==2500000 and .ceil==2500000)' >/dev/null; do
     ((SECONDS < deadline)) || { echo 'unchanged limit did not repair HTB rate drift' >&2; exit 1; }; sleep .25
 done
 measure_external repaired

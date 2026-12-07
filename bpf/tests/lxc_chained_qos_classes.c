@@ -109,7 +109,10 @@ static __always_inline int check(const struct __ctx_buff *ctx, bool ingress, __u
 		assert(ctx->priority == BAND + north_south);
 	} else {
 		assert(*status_code == TC_ACT_REDIRECT);
-		assert(ctx->priority == QOS_EGRESS_CLASS + north_south);
+		assert(ctx->priority ==
+		       (north_south ? QOS_EGRESS_NORTH_SOUTH : QOS_EGRESS_CLASS));
+		/* TC_PRIO_MAX: no band of a later qdisc is selected by it. */
+		assert(!(ctx->priority & 0xf));
 	}
 
 	test_finish();

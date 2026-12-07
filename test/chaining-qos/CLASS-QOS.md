@@ -23,8 +23,8 @@ There is no list of prefixes. The endpoint program (`qos_north_south()` in `bpf/
 
 | Direction | Peer | Limit | Queue |
 | --- | --- | --- | --- |
-| Default out | inside the cluster | `kubernetes.io/egress-bandwidth` | HTB class `c1:3` on the endpoint's IFB |
-| North-south out | outside the cluster | `qos.cilium.io/north-south-egress-bandwidth` | HTB class `c1:4` on the endpoint's IFB |
+| Default out | inside the cluster | `kubernetes.io/egress-bandwidth` | HTB class `c1:10` on the endpoint's IFB |
+| North-south out | outside the cluster | `qos.cilium.io/north-south-egress-bandwidth` | HTB class `c1:20` on the endpoint's IFB |
 | Default in | inside the cluster | `kubernetes.io/ingress-bandwidth` | first of a pair of PRIO bands on the host-side veth |
 | North-south in | outside the cluster | `qos.cilium.io/north-south-ingress-bandwidth` | second band of that pair |
 

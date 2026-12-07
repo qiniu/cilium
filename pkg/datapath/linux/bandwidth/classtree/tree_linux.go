@@ -17,12 +17,14 @@ import (
 // is not north-south: peers inside the cluster and unknown ones.
 type Limits struct{ Default, NorthSouth uint64 }
 
-// The endpoint program has these as QOS_EGRESS_CLASS in bpf/bpf_lxc.c, and
-// takes the north-south class to be the one after the default.
+// The endpoint program has these as QOS_EGRESS_CLASS and
+// QOS_EGRESS_NORTH_SOUTH in bpf/bpf_lxc.c. skb->priority keeps the class
+// past the IFB, and the qdiscs of the node's devices pick a band by its low
+// four bits: those stay zero, which is the band of unmarked traffic.
 const (
 	major        = 0xc1
-	DefaultClass = 3
-	NorthSouth   = 4
+	DefaultClass = 0x10
+	NorthSouth   = 0x20
 )
 
 // ClassID is the handle of a class of the tree Install puts on a staging

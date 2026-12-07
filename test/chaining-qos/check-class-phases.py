@@ -21,8 +21,8 @@ def leaf(window, direction, traffic, when):
     rows = load(window / f'{direction}-{when}.json')
     leaves = sorted((q for q in rows if q['kind'] == 'fq_codel'), key=lambda q: q['parent'])
     if direction == 'out':
-        # Two classes of one tree on the IFB: default :3, north-south :4.
-        queue, = [q for q in leaves if q['parent'].endswith(':3' if traffic == 'ew' else ':4')]
+        # Two classes of one tree on the IFB: default :10, north-south :20.
+        queue, = [q for q in leaves if q['parent'].endswith(':10' if traffic == 'ew' else ':20')]
     else:
         # One tree per band of the veth: the default band, then north-south.
         default, north_south = leaves
