@@ -686,6 +686,117 @@ struct {
 	__uint(max_entries, 1);
 } cilium_tail_call_buffer6 __section_maps_btf;
 
+#ifdef ENABLE_CHAINED_QOS_CLASSES
+struct qos_link_key {
+	__u32 ep_id;
+	__u32 ifindex;
+};
+
+/* One publication switches both directions: the egress IFB ifindex and
+ * the handle of the first of a pair of fully populated PRIO bands on the
+ * host-side veth. The first band takes the default class, the next one
+ * north-south. On the IFB these are two classes of one HTB, the agent's
+ * classtree.ClassID() of classtree.DefaultClass and classtree.NorthSouth.
+ * The priority stays on the packet after the IFB: its low four bits, by
+ * which the qdiscs of the node's devices select a band, are zero.
+ */
+#define QOS_EGRESS_CLASS 0x00c10010
+#define QOS_EGRESS_NORTH_SOUTH 0x00c10020
+struct qos_links {
+	__u32 out;
+	__u32 in;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__type(key, struct qos_link_key);
+	__type(value, struct qos_links);
+	__uint(max_entries, THROTTLE_MAP_SIZE);
+	__uint(pinning, LIBBPF_PIN_BY_NAME);
+} cilium_qos_ifb __section_maps_btf;
+
+static __always_inline __u32 qos_class_target(const struct __ctx_buff *ctx, bool ingress)
+{
+	struct qos_link_key key = { .ep_id = LXC_ID, .ifindex = ctx->ifindex };
+	struct qos_links *links = map_lookup_elem(&cilium_qos_ifb, &key);
+
+	return links ? (ingress ? links->in : links->out) : 0;
+}
+
+/* Returns 1 for north-south traffic: the peer, the destination of the
+ * endpoint's packet or the source of a packet to it, is outside the cluster.
+ * That is world or a CIDR in the ipcache, as seen from this endpoint's VPC.
+ * A Service address is not in the ipcache when kube-proxy or Kube-OVN
+ * translates it rather than this program, but it is in the cluster: the
+ * agent keeps an entry without port for each of them.
+ *
+ * On egress the caller has resolved the identity of the destination. On
+ * ingress it is looked up here, as the policy program runs after this.
+ */
+static __always_inline __u32 qos_north_south(struct __ctx_buff *ctx, __be16 proto, bool ingress,
+					     __u32 identity)
+{
+	const struct remote_endpoint_info *info = NULL;
+	void *data, *data_end;
+
+	switch (proto) {
+#ifdef ENABLE_IPV4
+	case bpf_htons(ETH_P_IP): {
+		struct lb4_key svc = {
+			.dport = LB_SVC_WILDCARD_DPORT,
+			.proto = LB_SVC_WILDCARD_PROTO,
+		};
+		struct iphdr *ip4;
+
+		if (!revalidate_data(ctx, &data, &data_end, &ip4))
+			return 0;
+		svc.address = ingress ? ip4->saddr : ip4->daddr;
+		if (ingress) {
+			if (CONFIG(native_vpc_vni) > 0)
+				info = ipcache_lookup4_vni(&cilium_ipcache_vni, svc.address,
+							   V4_CACHE_KEY_LEN,
+							   CONFIG(native_vpc_vni));
+			if (!info)
+				info = lookup_ip4_remote_endpoint(svc.address, 0);
+			identity = info ? info->sec_identity : WORLD_IPV4_ID;
+		}
+		if (identity_is_cluster(identity))
+			return 0;
+		return !__lb4_lookup_service(&svc);
+	}
+#endif
+#ifdef ENABLE_IPV6
+	case bpf_htons(ETH_P_IPV6): {
+		struct lb6_key svc = {
+			.dport = LB_SVC_WILDCARD_DPORT,
+			.proto = LB_SVC_WILDCARD_PROTO,
+		};
+		struct ipv6hdr *ip6;
+
+		if (!revalidate_data(ctx, &data, &data_end, &ip6))
+			return 0;
+		ipv6_addr_copy(&svc.address,
+			       (union v6addr *)(ingress ? &ip6->saddr : &ip6->daddr));
+		if (ingress) {
+			if (CONFIG(native_vpc_vni) > 0)
+				info = ipcache_lookup6_vni(&cilium_ipcache_vni, &svc.address,
+							   V6_CACHE_KEY_LEN,
+							   CONFIG(native_vpc_vni));
+			if (!info)
+				info = lookup_ip6_remote_endpoint(&svc.address, 0);
+			identity = info ? info->sec_identity : WORLD_IPV6_ID;
+		}
+		if (identity_is_cluster(identity))
+			return 0;
+		return !__lb6_lookup_service(&svc);
+	}
+#endif
+	default:
+		return 0;
+	}
+}
+#endif
+
 /* Hands the pod's egress packet to a pacing qdisc when a chained CNI owns the
  * path from here to the wire.
  *
@@ -709,7 +820,7 @@ struct {
  */
 static __always_inline __maybe_unused int
 bwm_chained_egress(struct __ctx_buff *ctx __maybe_unused, __be16 proto __maybe_unused,
-		   int verdict)
+		   int verdict, __u32 dst_sec_identity __maybe_unused)
 {
 #if defined(ENABLE_BANDWIDTH_MANAGER)
 	__u32 ifindex = 0;
@@ -725,16 +836,28 @@ bwm_chained_egress(struct __ctx_buff *ctx __maybe_unused, __be16 proto __maybe_u
 	if (!CONFIG(cni_chaining_generic_veth))
 		return verdict;
 
-	ret = edt_sched_departure_aggregate(ctx, proto, LXC_ID, DIRECTION_EGRESS, true,
-					    &ifindex);
-	if (IS_ERR(ret))
-		return ret;
-	/* Endpoints without a limit keep their path: the detour is only worth
-	 * its queueing for a packet that has a departure time to honour. The
-	 * agent names the device in the entry of every endpoint it limits.
+#ifdef ENABLE_CHAINED_QOS_CLASSES
+	/* Select the class on the IFB here. Never let a socket select a
+	 * class (or the HTB direct FIFO) by priority.
 	 */
-	if (!ifindex)
-		return verdict;
+	ifindex = qos_class_target(ctx, false);
+	if (ifindex)
+		ctx->priority = qos_north_south(ctx, proto, false, dst_sec_identity) ?
+				QOS_EGRESS_NORTH_SOUTH : QOS_EGRESS_CLASS;
+#endif
+	if (!ifindex) {
+		ret = edt_sched_departure_aggregate(ctx, proto, LXC_ID, DIRECTION_EGRESS, true,
+						    &ifindex);
+		if (IS_ERR(ret))
+			return ret;
+		/* Endpoints without a limit keep their path: the detour is only
+		 * worth its queueing for a packet that has a departure time to
+		 * honour. The agent names the device in the entry of every
+		 * endpoint it limits.
+		 */
+		if (!ifindex)
+			return verdict;
+	}
 
 	/* The aggregate has been accounted for here, so clear it: a later EDT
 	 * site must not pace the same packet twice.
@@ -1152,7 +1275,7 @@ int tail_handle_ipv6_cont(struct __ctx_buff *ctx)
 	__s8 ext_err = 0;
 	int ret = handle_ipv6_from_lxc(ctx, &dst_sec_identity, &ext_err);
 
-	ret = bwm_chained_egress(ctx, bpf_htons(ETH_P_IPV6), ret);
+	ret = bwm_chained_egress(ctx, bpf_htons(ETH_P_IPV6), ret, dst_sec_identity);
 	if (IS_ERR(ret))
 		return send_drop_notify_ext(ctx, SECLABEL_IPV6, dst_sec_identity,
 					    TRACE_EP_ID_UNKNOWN, ret, ext_err,
@@ -1754,7 +1877,7 @@ int tail_handle_ipv4_cont(struct __ctx_buff *ctx)
 
 	int ret = handle_ipv4_from_lxc(ctx, &dst_sec_identity, &ext_err);
 
-	ret = bwm_chained_egress(ctx, bpf_htons(ETH_P_IP), ret);
+	ret = bwm_chained_egress(ctx, bpf_htons(ETH_P_IP), ret, dst_sec_identity);
 	if (IS_ERR(ret))
 		return send_drop_notify_ext(ctx, SECLABEL_IPV4, dst_sec_identity,
 					    TRACE_EP_ID_UNKNOWN, ret, ext_err,
@@ -2725,6 +2848,15 @@ int cil_to_container(struct __ctx_buff *ctx)
 	__u16 proto;
 	int ret;
 
+#ifdef ENABLE_CHAINED_QOS_CLASSES
+	/* The veth qdisc is after policy. Only the trusted endpoint program
+	 * selects a staging band; host/proxy and non-IP use its default FQ.
+	 */
+	__u32 class_band = qos_class_target(ctx, true);
+
+	if (class_band)
+		ctx->priority = 0;
+#endif
 	if (!validate_ethertype(ctx, &proto)) {
 		ret = DROP_UNSUPPORTED_L2;
 		goto out;
@@ -2795,11 +2927,19 @@ int cil_to_container(struct __ctx_buff *ctx)
 	if (CONFIG(cni_chaining_generic_veth) &&
 	    identity != HOST_ID &&
 	    magic != MARK_MAGIC_PROXY_INGRESS && magic != MARK_MAGIC_PROXY_EGRESS) {
-		ret = edt_sched_departure_aggregate(ctx, proto, LXC_ID, DIRECTION_INGRESS,
-						    true, NULL);
-		if (IS_ERR(ret))
-			return send_drop_notify(ctx, identity, sec_label, LXC_ID,
-						ret, METRIC_INGRESS);
+#ifdef ENABLE_CHAINED_QOS_CLASSES
+		if (class_band && (proto == bpf_htons(ETH_P_IP) ||
+				   proto == bpf_htons(ETH_P_IPV6)))
+			ctx->priority = class_band + qos_north_south(ctx, proto, true, 0);
+		else
+#endif
+		{
+			ret = edt_sched_departure_aggregate(ctx, proto, LXC_ID, DIRECTION_INGRESS,
+							    true, NULL);
+			if (IS_ERR(ret))
+				return send_drop_notify(ctx, identity, sec_label, LXC_ID,
+							ret, METRIC_INGRESS);
+		}
 	}
 #endif /* !ENABLE_HOST_ROUTING && ENABLE_BANDWIDTH_MANAGER */
 
