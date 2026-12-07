@@ -28,7 +28,20 @@ func TestParsePolicy(t *testing.T) {
 	p, err = ParsePolicy(annotations)
 	require.NoError(t, err)
 	require.Equal(t, Policy{Ingress: &Limits{Default: 50000000, NorthSouth: 1500000}}, p)
-	for _, v := range []string{"", "0", "-1M", "12345.6", "18446744073709551616", "oops"} {
+	// Empty is absent: removing the key afterwards raises no watcher event.
+	annotations["qos.cilium.io/north-south-egress-bandwidth"] = ""
+	p, err = ParsePolicy(annotations)
+	require.NoError(t, err)
+	require.Equal(t, Policy{Ingress: &Limits{Default: 50000000, NorthSouth: 1500000}}, p)
+	annotations[key], annotations["kubernetes.io/ingress-bandwidth"] = "", "50M"
+	p, err = ParsePolicy(annotations)
+	require.NoError(t, err)
+	require.Equal(t, Policy{}, p)
+	annotations[key], annotations["kubernetes.io/ingress-bandwidth"] = "1.5M", ""
+	p, err = ParsePolicy(annotations)
+	require.NoError(t, err)
+	require.Equal(t, Policy{Ingress: &Limits{NorthSouth: 1500000}}, p)
+	for _, v := range []string{"0", "-1M", "12345.6", "18446744073709551616", "oops"} {
 		annotations["qos.cilium.io/north-south-egress-bandwidth"] = v
 		p, err = ParsePolicy(annotations)
 		require.Error(t, err)

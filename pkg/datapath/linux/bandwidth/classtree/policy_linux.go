@@ -27,7 +27,9 @@ func ParsePolicy(annotations map[string]string) (Policy, error) {
 		limits   **Limits
 	}{{"ingress", NorthSouthIngressBandwidth, &p.Ingress}, {"egress", NorthSouthEgressBandwidth, &p.Egress}} {
 		ns := d.ns
-		if _, override := annotations[ns]; !override {
+		// An empty value is no annotation: the pod watcher and the legacy
+		// path cannot tell the two apart either.
+		if annotations[ns] == "" {
 			continue
 		}
 		l := new(Limits)
@@ -35,8 +37,8 @@ func ParsePolicy(annotations map[string]string) (Policy, error) {
 			key   string
 			value *uint64
 		}{{ns, &l.NorthSouth}, {"kubernetes.io/" + d.name + "-bandwidth", &l.Default}} {
-			s, ok := annotations[field.key]
-			if !ok {
+			s := annotations[field.key]
+			if s == "" {
 				continue
 			}
 			q, err := resource.ParseQuantity(s)
