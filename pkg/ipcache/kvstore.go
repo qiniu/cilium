@@ -22,7 +22,6 @@ import (
 	storepkg "github.com/cilium/cilium/pkg/kvstore/store"
 	"github.com/cilium/cilium/pkg/lock"
 	"github.com/cilium/cilium/pkg/logging/logfields"
-	"github.com/cilium/cilium/pkg/option"
 	"github.com/cilium/cilium/pkg/source"
 	"github.com/cilium/cilium/pkg/types"
 	"github.com/cilium/cilium/pkg/u8proto"
@@ -180,17 +179,6 @@ func (s *IPIdentitySynchronizer) Upsert(ctx context.Context, params *UpsertParam
 // by IP+VNI to keep overlapping IPs from different VPCs distinct.
 func (s *IPIdentitySynchronizer) upsertLocal(params *UpsertParams) error {
 	if s.ipc == nil {
-		return nil
-	}
-
-	// In native-vpc mode a zero VNI is an error (the endpoint-create path
-	// rejects such pods); refuse to register a plain-IP entry that would
-	// collide with overlapping VPC subnets.
-	if option.Config.EnableNativeVPC && params.Vni == 0 {
-		s.logger.Error("native-vpc endpoint is missing a valid VNI; skipping local ipcache registration",
-			logfields.IPAddr, params.IP,
-			logfields.K8sPodName, params.K8sNamespace+"/"+params.K8sPodName,
-		)
 		return nil
 	}
 

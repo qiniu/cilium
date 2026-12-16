@@ -536,6 +536,18 @@ func TestSyncVNIFromPodAnnotation(t *testing.T) {
 			"downgrading to the plain scheme would merge the endpoint with the same IP in another VPC")
 	})
 
+	t.Run("a matched address without a key keeps its existing scope", func(t *testing.T) {
+		underlay := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-pod", Namespace: "default",
+			Annotations: map[string]string{"ovn.kubernetes.io/ip_address": "192.0.2.12"}}}
+
+		ep := newEndpoint()
+		ep.IPv4 = netip.MustParseAddr("192.0.2.12")
+		ep.logger.Store(hivetest.Logger(t))
+		ep.VNIID = 36
+		require.False(t, ep.SyncVNIFromPodAnnotation(underlay))
+		require.Equal(t, uint64(36), ep.GetVNIID())
+	})
+
 	t.Run("missing annotation with VNI 0 is a no-op", func(t *testing.T) {
 		ep := newEndpoint()
 		require.False(t, ep.SyncVNIFromPodAnnotation(&corev1.Pod{
@@ -1635,6 +1647,23 @@ func TestIdentitySyncRemovesRestoredScope(t *testing.T) {
 	// Deleting the endpoint removes the entry it wrote.
 	ep.controllers.RemoveAllAndWait()
 	require.Empty(t, live.Keys())
+}
+
+// Identity sync uses the admitted scope even before Pod metadata is restored.
+func TestIdentitySyncPlain(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	option.Config.EnableNativeVPC = true
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	live := newLiveIPCache()
+	ep := newIdentitySyncTestEndpoint(t, live, 0)
+	ep.unconditionalLock()
+	ep.runIPIdentitySync(ep.IPv4)
+	ep.unlock()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Equal(c, []string{"10.98.0.2"}, live.Keys())
+	}, 5*time.Second, 10*time.Millisecond)
+	ep.controllers.RemoveAllAndWait()
+	require.Equal(t, []string{"+10.98.0.2", "-10.98.0.2"}, live.Ops())
 }
 
 // A run of params registered before an identity change (the controller took

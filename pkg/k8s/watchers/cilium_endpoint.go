@@ -251,11 +251,10 @@ func (k *K8sCiliumEndpointsWatcher) endpointUpdated(oldEndpoint, endpoint *types
 	}
 
 	vni := ciliumEndpointVNI(endpoint)
-	// In native-vpc mode a CEP without a VNI is an error (the endpoint-create
-	// path rejects such pods). Skip registration instead of writing a plain-IP
-	// entry that collides with overlapping VPC subnets.
-	if option.Config.EnableNativeVPC && vni == 0 {
-		k.logger.Error("native-vpc CiliumEndpoint is missing a valid VNI annotation; skipping ipcache registration",
+	// An omitted annotation selects plain scope. An explicit zero or
+	// malformed value must never publish the address in plain scope.
+	if _, annotated := endpoint.Annotations[annotation.CiliumEndpointNativeVPCVNI]; option.Config.EnableNativeVPC && vni == 0 && annotated {
+		k.logger.Error("native-vpc CiliumEndpoint has an invalid VNI annotation; skipping ipcache registration",
 			logfields.K8sPodName, endpoint.Namespace+"/"+endpoint.Name,
 		)
 		return

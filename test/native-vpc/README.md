@@ -34,6 +34,7 @@ another VPC's traffic.
 | `55-vni-scope-change.sh` | a running pod follows a changed tunnel_key (at runtime and on restore), a missing key never moves it, and a move leaves nothing behind |
 | `50-datapath.sh`      | BPF map layouts, per-endpoint load-time VNI, and the debug tooling             |
 | `60-service.sh`       | services are resolved by kube-ovn, not rewritten by Cilium                     |
+| `75-underlay.sh`      | qbox/las#5717: per-interface scope, policy, agent restart and deletion. This fixture uses a plain vlan attachment and checks the primary's VNI when present. Self-contained fixture; skipped without multus |
 | `70-lifecycle.sh`     | CEP annotation, annotation loss, agent restart, pod deletion                   |
 | `80-logs.sh`          | log and counter review: no errors, only expected warnings, explained drops     |
 | `90-cleanup.sh`       | removes everything                                                            |

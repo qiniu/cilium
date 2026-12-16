@@ -76,35 +76,36 @@ network is configured (CNI ADD):
    kube-ovn rewrites every pod from its subnet key to its VPC key.
 
 A zero or missing annotation therefore only occurs for pods that are not in
-an OVN VPC scope (hostNetwork pods, non-OVN/vlan subnets) or for legacy pods
-before the backfill above has run.
+an OVN VPC scope (hostNetwork pods, kube-ovn vlan subnets, non-OVN networks)
+or for legacy pods before the backfill above has run.
 
 Cilium side decision table
 ==========================
 
-On endpoint creation and on every endpoint restore, Cilium re-reads the
-``tunnel_key`` annotation and applies the following decision table (the
-annotation is the single source of truth):
+On endpoint creation and restore, Cilium reads the provider's ``tunnel_key``.
+For an endpoint IP to use the plain scope, it must match the ``ip_address``
+of exactly one provider. Cilium then checks that provider's annotations:
 
-* annotation **absent** -> the pod uses the native (non-VPC) scheme
-  (``VNIID = 0``), which is the normal case for hostNetwork pods and non-OVN
-  subnets;
+* annotation **absent** -> admit a new interface with a unique address
+  match in plain scope (``VNIID = 0``). Reject an unresolved address.
+  The CiliumEndpoint omits ``native-vpc.cilium.io/vni``. Remote nodes wait
+  for that object before registering a plain IP. An explicit ``"0"`` on
+  the CiliumEndpoint is invalid.
+* annotation **empty or whitespace only** -> reject creation.
 * annotation present and **valid** (``0 < VNI <= 16777215``) -> ``VNIID`` is
   set to the annotation value;
 * annotation present and **0 / unparsable / out of range** -> an error is
   logged. A zero tunnel_key violates the kube-ovn guarantee (kube-ovn only
   ever writes a non-zero key), so the kube-ovn side must be investigated.
 
-An endpoint that already has a VNI is never downgraded to the plain scheme by a
-missing or broken annotation: that would merge it with the same IP in another
-VPC and give it a foreign identity. The last known VNI is kept (fail closed;
-at worst the endpoint stays isolated) and the condition is logged as an error.
-Endpoint *creation* is stricter still: a non-hostNetwork pod without a usable
-annotation is rejected, so the CNI ADD is retried instead of creating an
-endpoint outside any VPC. The single authoritative "not in any VPC" signal is
-``pod.spec.hostNetwork``, which is immutable, unlike an annotation.
+Plain addresses must be unique and must not overlap VPC subnets or node
+addresses. A VPC lookup falls back to the plain ipcache on a miss. If a
+VPC address is visible before its key, a newly created endpoint can publish
+that address in plain scope until its VNI and identity converge. Ensure the
+CNI publishes both together. An existing endpoint keeps its VNI on a missing
+or malformed key, including during restore.
 
-When ``VNIID`` drops to 0 (annotation removed or broken), the endpoint also
+When ``VNIID`` resets to 0 for a hostNetwork pod, the endpoint also
 loses its ``vni:io-cilium-native-vpc-vni=<vni>`` identity label: the
 metadata resolver removes any
 stale label and re-resolves the identity, so the endpoint fully returns to
@@ -311,11 +312,13 @@ Writers (key construction)
 | pod watcher old-IP delete            | yes*      | uses the NEW pod's VNI (VNI immutable     |
 |                                      |           | per kube-ovn, so old==new in practice)    |
 +--------------------------------------+-----------+-------------------------------------------+
-| CiliumEndpoint watcher register      | yes       | ``ip@vni:N`` key                          |
+| CiliumEndpoint watcher register      | yes       | ``ip@vni:N`` key; plain key for a CEP     |
+|                                      |           | without the annotation (vlan subnet)      |
 +--------------------------------------+-----------+-------------------------------------------+
 | CEP VNI annotation (write)           | yes       | ``native-vpc.cilium.io/vni`` written at   |
 |                                      |           | CEP create and backfilled by an escaped   |
-|                                      |           | JSON-Patch (RFC 6901) on existing CEPs    |
+|                                      |           | JSON-Patch (RFC 6901) on existing CEPs;   |
+|                                      |           | absent (removed) for a vlan subnet        |
 +--------------------------------------+-----------+-------------------------------------------+
 | CEP informer transform               | yes       | keeps *only* that annotation; dropping    |
 |                                      |           | it would leave every remote endpoint      |
@@ -325,8 +328,8 @@ Writers (key construction)
 +--------------------------------------+-----------+-------------------------------------------+
 | CiliumEndpoint watcher delete        | yes       | key from the deleted CEP's VNI            |
 +--------------------------------------+-----------+-------------------------------------------+
-| local identity sync (upsertLocal)    | yes       | ``ip@vni:N`` key; VNI=0 rejected in       |
-|                                      |           | native-vpc (documented constraint)        |
+| local identity sync (upsertLocal)    | yes       | ``ip@vni:N`` for VPC endpoints, plain IP  |
+|                                      |           | for endpoints with VNI 0                  |
 +--------------------------------------+-----------+-------------------------------------------+
 | kvstore identity sync (Upsert)       | yes       | ``IPIdentityPair.Vni`` + scoped key       |
 +--------------------------------------+-----------+-------------------------------------------+
@@ -480,6 +483,12 @@ CNI ADD*, and gets its own endpoint, its own identity and its own
 which is the point, since traffic entering through an EIP / VPC NAT gateway
 reaches the pod on the attached interface and never passes the primary one.
 
+Each interface (``eth0``, ``net1``, ``net2``, and so on) independently uses
+its subnet's scope. A VPC endpoint publishes its non-zero VNI in the
+``native-vpc.cilium.io/vni`` annotation on its CiliumEndpoint. A kube-ovn
+vlan endpoint uses the plain ipcache and omits the annotation. An explicit
+``"0"`` is invalid. The same pod can mix both modes in any order.
+
 Deployment: the NAD's ``spec.config`` must be a *conflist* that chains
 ``cilium-cni`` behind ``kube-ovn``, exactly as the cluster's primary CNI
 configuration does, and the Cilium plugin of a NAD must declare
@@ -518,11 +527,8 @@ What makes an attachment different from the primary interface:
   ``k8s.v1.cni.cncf.io/network-status`` annotation only after every delegate
   has returned, so the name is not readable while Cilium runs inside the
   delegate chain, whereas kube-ovn writes ``ip_address`` and ``tunnel_key``
-  before its own CNI ADD returns. That ordering is a hard requirement: a
-  kube-ovn that does not write the per-provider ``tunnel_key`` before its CNI
-  ADD returns makes every attachment fail closed. The decision table is
-  unchanged: an attachment with a missing or broken ``tunnel_key`` is rejected, never
-  silently given the primary interface's VNI. If two interfaces of one pod
+  before its own CNI ADD returns for VPC subnets. A matched attachment
+  without a key uses plain scope. A malformed key is rejected. If two interfaces of one pod
   were allocated the *same* address in different VPCs, no signal is left to
   tell them apart and the endpoint is rejected as well, rather than put in
   whichever VPC the annotation map happened to yield first.
@@ -555,12 +561,9 @@ Known limits:
   delegates in reverse order, so the attachment's DEL takes the primary
   endpoint with it and the primary's own DEL is a no-op); detaching an
   interface from a running pod would need a delete by CNI attachment ID.
-* A NAD that is not an OVN overlay subnet has no ``tunnel_key``: kube-ovn
-  writes none for its vlan/underlay subnets, and a macvlan attachment
-  is not allocated by kube-ovn at all. Either way the attachment is in no VPC:
-  native-vpc rejects the endpoint and the CNI ADD fails. It is never given
-  the primary interface's VNI, which would place it in a VPC it is not in. Do
-  not chain Cilium into such a NAD.
+* A VLAN attachment needs only its provider's ``ip_address`` for plain
+  scope. An address that kube-ovn did not allocate, such as one from an
+  unrelated macvlan plugin, cannot use this fallback.
 * The conntrack/NAT plane is unchanged: its key carries no VNI (see
   `Conntrack and NAT plane`_), and an attachment's endpoint shares the
   node-wide conntrack and NAT maps like any other endpoint. Cilium has no
@@ -675,9 +678,9 @@ restarts converge).
 +----+----------------------+---------------------------------------------------+
 | No | Plane                | Sign-off                                          |
 +====+======================+===================================================+
-| 1  | control              | complete; correct (creation and restore both fail |
-|    |                      | closed: a missing annotation rejects the endpoint |
-|    |                      | resp. keeps the last VNI); compatible (VNIID is   |
+| 1  | control              | a matched IP without a key starts in plain scope; |
+|    |                      | restore keeps the last VNI on a missing key;      |
+|    |                      | compatible (VNIID is                              |
 |    |                      | serialized, so a restart converges even without   |
 |    |                      | the pod store; inert when the mode is off)        |
 +----+----------------------+---------------------------------------------------+
@@ -752,7 +755,7 @@ identity label, a CiliumEndpoint annotation, and endpoint-manager identifiers.
 |                                               | is fixed)                                        |
 +-----------------------------------------------+--------------------------------------------------+
 | ``pkg/endpoint/api/endpoint_api_manager.go``  | reads the annotation before conflict detection;  |
-|                                               | rejects missing/0/unparsable/out-of-range;       |
+|                                               | rejects empty/0/unparsable/out-of-range;         |
 |                                               | conflict detection keyed by (VNI, IP);           |
 |                                               | ``requireVNI`` fails closed when the pod         |
 |                                               | metadata is unavailable                          |

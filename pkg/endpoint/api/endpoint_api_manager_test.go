@@ -180,7 +180,7 @@ func TestParseVNIFromPod(t *testing.T) {
 				},
 			},
 			key:           vniKey,
-			expectedError: `native-vpc pod / is missing tunnel_key annotation "your-cni.io/vni": a non-zero VNI is mandatory for every non-hostNetwork pod`,
+			expectedError: `native-vpc pod /: missing tunnel_key annotation "your-cni.io/vni"`,
 		},
 		{
 			name: "Empty annotation value",
@@ -192,7 +192,7 @@ func TestParseVNIFromPod(t *testing.T) {
 				},
 			},
 			key:           vniKey,
-			expectedError: `native-vpc pod / is missing tunnel_key annotation "your-cni.io/vni": a non-zero VNI is mandatory for every non-hostNetwork pod`,
+			expectedError: `native-vpc pod /: annotation "your-cni.io/vni" value "" is not a number: strconv.ParseUint: parsing "": invalid syntax`,
 		},
 		{
 			name: "Valid VNI",
@@ -276,16 +276,50 @@ func TestParseVNIFromPod(t *testing.T) {
 			"ovn.kubernetes.io/ip_address": "10.16.0.5",
 			vniKey:                         "36",
 			"net1.default.ovn.kubernetes.io/ip_address": "192.168.1.10",
+			"net1.default.ovn.kubernetes.io/tunnel_key": "0",
 		}}}
 		_, err := parseVNIFromPod(pod, "192.168.1.10", logger)
-		assert.EqualError(t, err, `native-vpc pod / is missing tunnel_key annotation "net1.default.ovn.kubernetes.io/tunnel_key": a non-zero VNI is mandatory for every non-hostNetwork pod`)
+		assert.ErrorContains(t, err, `annotation "net1.default.ovn.kubernetes.io/tunnel_key" is 0`)
 	})
 }
 
-// TestRequireVNI pins the native-vpc control-plane invariant: an endpoint of a
-// non-hostNetwork Kubernetes pod must never be created without a VNI, in
-// particular when the pod metadata could not be fetched (that path only logs a
-// warning and would otherwise fall back to the plain-IP scheme).
+// Both primary and attached interfaces can use either scope.
+func TestParseVNIFromPodAmbiguous(t *testing.T) {
+	prevEnabled, prevKey := option.Config.EnableNativeVPC, option.Config.NativeVPCVNIAnnotation
+	option.Config.EnableNativeVPC = true
+	option.Config.NativeVPCVNIAnnotation = "ovn.kubernetes.io/tunnel_key"
+	t.Cleanup(func() {
+		option.Config.EnableNativeVPC = prevEnabled
+		option.Config.NativeVPCVNIAnnotation = prevKey
+	})
+	pod := &slim_corev1.Pod{ObjectMeta: slim_metav1.ObjectMeta{Annotations: map[string]string{
+		"ovn.kubernetes.io/ip_address":                      "10.16.0.5",
+		"ovn.kubernetes.io/tunnel_key":                      "1",
+		"wz-vm-cu.kube-system.ovn.kubernetes.io/ip_address": "101.69.135.158",
+	}}}
+	logger := hivetest.Logger(t)
+	check := func(ip string, want int64) {
+		t.Helper()
+		vni, err := parseVNIFromPod(pod, ip, logger)
+		require.NoError(t, err)
+		require.Equal(t, want, vni, ip)
+	}
+	check("10.16.0.5", 1)
+	check("101.69.135.158", unsetVNI)
+
+	// Reverse the roles and add a second attachment in the plain scope.
+	pod.Annotations = map[string]string{
+		"ovn.kubernetes.io/ip_address":             "101.69.135.158",
+		"lan.default.ovn.kubernetes.io/ip_address": "10.16.0.5",
+		"lan.default.ovn.kubernetes.io/tunnel_key": "7",
+		"wan.default.ovn.kubernetes.io/ip_address": "192.0.2.5",
+	}
+	check("101.69.135.158", unsetVNI)
+	check("10.16.0.5", 7)
+	check("192.0.2.5", unsetVNI)
+}
+
+// A VPC interface requires a VNI even when pod metadata could not be fetched.
 func TestRequireVNI(t *testing.T) {
 	prev := option.Config.NativeVPCVNIAnnotation
 	option.Config.NativeVPCVNIAnnotation = "ovn.kubernetes.io/tunnel_key"

@@ -149,6 +149,13 @@ func TestEndpointUpdatedVNIChangeRemovesOldKey(t *testing.T) {
 			wantUpserted: "10.99.0.11@vni:5",
 			wantDeleted:  nil,
 		},
+		{
+			name:         "plain endpoint moves into a VPC",
+			oldVNI:       "",
+			newVNI:       "7",
+			wantUpserted: "10.99.0.11@vni:7",
+			wantDeleted:  []string{"10.99.0.11"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ipc := &recordingIPCache{}
@@ -174,6 +181,77 @@ func TestEndpointUpdatedVNIChangeRemovesOldKey(t *testing.T) {
 				"the entry of the VPC the endpoint left must be removed")
 		})
 	}
+}
+
+// A CiliumEndpoint of an underlay (kube-ovn vlan) interface carries no VNI
+// annotation and is registered in the plain scope; an annotation that is not a
+// VNI ("0" included) is an error and is skipped.
+func TestEndpointUpdatedPlain(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	option.Config.EnableNativeVPC = true
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+
+	for vni, want := range map[string][]string{"": {"101.69.135.158"}, "0": nil, "x": nil} {
+		ipc := &recordingIPCache{}
+		w := &K8sCiliumEndpointsWatcher{
+			logger:      hivetest.Logger(t),
+			ipcache:     ipc,
+			wgConfig:    fakeTypes.WireguardConfig{},
+			ipsecConfig: fakeTypes.IPsecConfig{},
+		}
+		w.endpointUpdated(nil, vniCEP("vm.7.net1", "101.69.135.158", vni, 1234))
+		require.Equal(t, want, ipc.upserted, "vni annotation %q", vni)
+	}
+}
+
+// The remote endpoint may retain a VNI even if the Pod now looks like underlay.
+func TestUpdatePodHostDataPlainPrimary(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	prevAnn := option.Config.NativeVPCVNIAnnotation
+	option.Config.EnableNativeVPC = true
+	option.Config.NativeVPCVNIAnnotation = testVNIAnnotation
+	t.Cleanup(func() {
+		option.Config.EnableNativeVPC = prev
+		option.Config.NativeVPCVNIAnnotation = prevAnn
+	})
+
+	ipc := &recordingIPCache{}
+	w := &K8sPodWatcher{
+		logger:          hivetest.Logger(t),
+		ipcache:         ipc,
+		endpointManager: fakeEndpointManager{},
+		wgConfig:        fakeTypes.WireguardConfig{},
+		ipsecConfig:     fakeTypes.IPsecConfig{},
+	}
+	ips := k8sTypes.IPSlice{"101.69.135.158"}
+
+	pod := vniPod("vm", "101.69.135.158", "192.168.0.2", "")
+	pod.Spec.NodeName = "other-node"
+	require.NoError(t, w.updatePodHostData(nil, pod, nil, ips))
+	require.Empty(t, ipc.upserted, "wait for the remote CEP")
+
+	vpc := vniPod("vm", "101.69.135.158", "192.168.0.2", "5")
+	vpc.Spec.NodeName = "other-node"
+	underlay := vpc.DeepCopy()
+	underlay.Annotations = map[string]string{"ovn.kubernetes.io/ip_address": ips[0]}
+	require.NoError(t, w.updatePodHostData(vpc, underlay, ips, ips))
+	require.Empty(t, ipc.upserted)
+	require.Empty(t, ipc.deleted)
+
+	underlay.Spec.Containers = []slim_corev1.Container{{Name: "app", Image: "app:v1"}}
+	changed := underlay.DeepCopy()
+	changed.Spec.Containers[0].Image = "app:v2"
+	require.NoError(t, w.updatePodHostData(underlay, changed, ips, ips))
+	require.Empty(t, ipc.upserted, "a later spec change must not publish a plain key")
+	require.NoError(t, w.updatePodHostData(nil, changed, nil, ips))
+	require.Empty(t, ipc.upserted, "after restart only the CEP knows the remote scope")
+	require.Empty(t, ipc.deleted)
+
+	local := underlay.DeepCopy()
+	local.Spec.NodeName = nodeTypes.GetName()
+	w.endpointManager = fakeEndpointManager{eps: []*endpoint.Endpoint{{IPv4: netip.MustParseAddr(ips[0])}}}
+	require.NoError(t, w.updatePodHostData(nil, local, nil, ips))
+	require.Empty(t, ipc.upserted, "the local endpoint publishes the plain key")
 }
 
 func vniPod(name, ip, hostIP, vni string) *slim_corev1.Pod {
@@ -483,6 +561,50 @@ func TestCiliumEndpointPodName(t *testing.T) {
 		ObjectMeta: slim_metav1.ObjectMeta{Name: "client", Namespace: "default"},
 	}
 	require.Equal(t, "client", legacy.PodName())
+}
+
+func TestCEPAnnotationOnlyUpdates(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	option.Config.EnableNativeVPC = true
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+
+	logger := hivetest.Logger(t)
+	ipc := ipcache.NewIPCache(&ipcache.Configuration{Context: t.Context(), Logger: logger})
+	t.Cleanup(func() { require.NoError(t, ipc.Shutdown()) })
+	w := &K8sCiliumEndpointsWatcher{
+		logger: logger, ipcache: ipc, policyManager: fakePolicyManager{},
+		wgConfig: fakeTypes.WireguardConfig{}, ipsecConfig: fakeTypes.IPsecConfig{},
+	}
+	const ip = "192.0.2.12"
+	check := func(plain, scoped bool) {
+		t.Helper()
+		_, found := ipc.LookupByIP(ip)
+		require.Equal(t, plain, found)
+		_, found = ipc.LookupByIP(ipcache.KeyWithVNI(ip, 7))
+		require.Equal(t, scoped, found)
+	}
+	for _, value := range []string{"7", "0", ""} {
+		plain := vniCEP("vm", ip, "", 1234)
+		annotated := plain.DeepCopy()
+		annotated.Annotations = map[string]string{annotation.CiliumEndpointNativeVPCVNI: value}
+		unrelated := plain.DeepCopy()
+		unrelated.Annotations = map[string]string{"other": "changed"}
+		require.True(t, plain.DeepEqual(unrelated))
+		w.endpointUpdated(nil, plain)
+		check(true, false)
+		require.False(t, plain.DeepEqual(annotated), "watcher must process VNI %q", value)
+		w.endpointUpdated(plain, annotated)
+		check(false, value == "7")
+		w.endpointDeleted(annotated)
+		check(false, false)
+
+		w.endpointUpdated(nil, annotated)
+		require.False(t, annotated.DeepEqual(plain))
+		w.endpointUpdated(annotated, plain)
+		check(true, false)
+		w.endpointDeleted(plain)
+		check(false, false)
+	}
 }
 
 // TestCoalescedCEPRecreationIsCleanedUp pins the watcher's DeepEqual filter
