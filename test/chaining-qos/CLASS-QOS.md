@@ -52,6 +52,8 @@ What follows from that:
 - If a load balancer rewrites the source to the InternalIP of a node, the traffic is not north-south. If it rewrites it to the join address, it is.
 - With native VPC the identities of Pods are in the ipcache scoped by VNI and the others in the global one; the former is looked up first.
 - Pods of another cluster of a cluster mesh have global identities: default.
+- A root qdisc somebody else put on the host-side veth is never replaced: the ingress limits of that Pod, default and north-south, are not applied and the agent logs an error.
+- `bandwidth.cilium.io/priority` has no effect on the egress of a Pod with a north-south egress override: `skb->priority` selects the class on the IFB instead. See [#83](https://github.com/qiniu/cilium/issues/83).
 - Without a default, traffic that is not north-south is not rate-limited. With no override for a direction at all, its existing Kubernetes annotation still limits all traffic as one aggregate, exactly as before. L7 proxies are not covered.
 
 ## Run

@@ -204,27 +204,53 @@ func (m *manager) UpdateClassBandwidth(ep uint16, name string, annotations map[s
 	if err := s.redirects.Lookup(k, &old); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return err
 	}
-	// Queues that already match are left alone, so that an unchanged
-	// annotation or a restart of the agent drops nothing.
-	if old != (classLinks{}) {
-		if intact, err := s.targetsIntact(k, dev, old, p); err != nil || intact {
-			return err
-		}
-	}
-	out, err := s.stageEgress(k, dev, p.Egress)
+	// Queues that already match are left alone, each direction on its own,
+	// so that an unchanged annotation, a restart of the agent or a change
+	// of the other direction drops nothing.
+	keepOut, err := s.egressIntact(k, old.Out, p.Egress)
 	if err != nil {
 		return err
 	}
-	in, err := s.stageIngress(dev, p.Ingress, old.In)
-	if err != nil {
-		return errors.Join(err, s.removeLink(k, out))
+	keepIn, err := s.ingressIntact(dev, old.In, p.Ingress)
+	if err != nil || (keepOut && keepIn) {
+		return err
+	}
+	keepFQ := annotations[IngressBandwidth] != ""
+	out, in := old.Out, old.In
+	// Take back what this update staged; what is kept is still in use.
+	unstage := func() (err error) {
+		if !keepOut {
+			err = s.removeLink(k, out)
+		}
+		if !keepIn {
+			err = errors.Join(err, retireIngress(k, in, old.In, keepFQ))
+		}
+		return err
+	}
+	if !keepOut {
+		if out, err = s.stageEgress(k, dev, p.Egress); err != nil {
+			return err
+		}
+	}
+	if !keepIn {
+		// stageIngress cleans up after itself.
+		if in, err = s.stageIngress(dev, p.Ingress, old.In); err != nil {
+			keepIn = true
+			return errors.Join(err, unstage())
+		}
 	}
 	if err := s.redirects.Put(k, classLinks{out, in}); err != nil {
-		return errors.Join(err, s.removeLink(k, out), retireIngress(k, in, old.In, annotations[IngressBandwidth] != ""))
+		return errors.Join(err, unstage())
 	}
 	// shortcut: no retry, what a failed removal leaves behind is collected
 	// by the sweep after the next restart of the agent.
-	return errors.Join(s.removeLink(k, old.Out), retireIngress(k, old.In, in, annotations[IngressBandwidth] != ""))
+	if !keepOut {
+		err = s.removeLink(k, old.Out)
+	}
+	if !keepIn {
+		err = errors.Join(err, retireIngress(k, old.In, in, keepFQ))
+	}
+	return err
 }
 
 func (s *classState) forget(k classKey, keepFQ bool) error {

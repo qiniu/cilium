@@ -7,11 +7,13 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/hive/hivetest"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 
 	"github.com/cilium/cilium/pkg/datapath/linux/bandwidth/classtree"
 	"github.com/cilium/cilium/pkg/datapath/linux/safenetlink"
+	"github.com/cilium/cilium/pkg/option"
 	"github.com/cilium/cilium/pkg/testutils"
 	"github.com/cilium/cilium/pkg/testutils/netns"
 )
@@ -75,7 +77,23 @@ func TestPrivilegedChainedClassLifecycle(t *testing.T) {
 		require.NoError(t, m.UpdateClassBandwidth(123, "pod", a))
 		require.NoError(t, table.Lookup(k, &got))
 		require.Equal(t, first, got)
-		a[in] = "bad"
+		// A change of one direction leaves the queues of the other alone.
+		a[in] = "16M"
+		require.NoError(t, m.UpdateClassBandwidth(123, "pod", a))
+		require.NoError(t, table.Lookup(k, &got))
+		require.Equal(t, first.Out, got.Out)
+		require.NotEqual(t, first.In, got.In)
+		first = got
+		a[out] = "11M"
+		require.NoError(t, m.UpdateClassBandwidth(123, "pod", a))
+		require.NoError(t, table.Lookup(k, &got))
+		require.NotEqual(t, first.Out, got.Out)
+		require.Equal(t, first.In, got.In)
+		ok, err := hasTree(dev, got.In, uint32(ingressMajor(got.In))<<16, classtree.Limits{Default: 30_000_000})
+		require.NoError(t, err)
+		require.True(t, ok, "the kept band lost its limiter")
+		first = got
+		a[in], a[out] = "bad", "10M"
 		require.Error(t, m.UpdateClassBandwidth(123, "pod", a))
 		require.NoError(t, table.Lookup(k, &got))
 		require.Equal(t, first, got)
@@ -137,8 +155,7 @@ func TestPrivilegedChainedClassLifecycle(t *testing.T) {
 		require.NoError(t, m.UpdateClassBandwidth(123, "pod", a))
 		require.NoError(t, table.Lookup(k, &got))
 		require.Zero(t, got.In)
-		_, err = netlink.LinkByIndex(int(first.Out))
-		require.Error(t, err)
+		require.Equal(t, first.Out, got.Out)
 		require.NoError(t, m.DeleteClassBandwidth(123, "pod"))
 		require.ErrorIs(t, table.Lookup(k, &got), ebpf.ErrKeyNotExist)
 		// Interrupted after creating PRIO, before adding FQ or publishing.
@@ -163,6 +180,10 @@ func TestPrivilegedChainedClassLifecycle(t *testing.T) {
 		require.NoError(t, netlink.QdiscReplace(foreign))
 		a[in] = "10M"
 		a[IngressBandwidth] = "20M"
+		// As the endpoint's event does: the aggregate limit goes first.
+		m.enabled = true
+		m.params = bandwidthManagerParams{Log: hivetest.Logger(t), DaemonConfig: &option.DaemonConfig{CNIChainingMode: "generic-veth"}}
+		m.UpdateIngressBandwidthLimit(123, "pod", 2_500_000)
 		require.Error(t, m.UpdateClassBandwidth(123, "pod", a))
 		q, err = rootQdisc(dev)
 		require.NoError(t, err)

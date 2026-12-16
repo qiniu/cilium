@@ -62,7 +62,7 @@ func (s *classState) stageIngress(dev netlink.Link, limits *classtree.Limits, ol
 		return 0, err
 	}
 	if !isClassRoot(q) {
-		if q != nil && q.Attrs().Handle != 0 && !isIngressFq(q) {
+		if foreignRoot(q) {
 			return 0, fmt.Errorf("foreign root %s on %s", q.Type(), dev.Attrs().Name)
 		}
 		p := &netlink.Prio{QdiscAttrs: netlink.QdiscAttrs{LinkIndex: idx, Handle: ingressRoot, Parent: netlink.HANDLE_ROOT}, Bands: ingressBands}

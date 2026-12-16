@@ -34,41 +34,42 @@ func recoverClassRoot(dev netlink.Link, active uint32) error {
 	return retireIngress(classKey{Veth: uint32(dev.Attrs().Index)}, inactive, active, false)
 }
 
-// targetsIntact reports whether what the endpoint's entry names in the kernel
-// is what the policy asks for. Only the endpoint's own links are inspected;
-// orphans are collected once, by the sweep after restore.
-func (s *classState) targetsIntact(k classKey, dev netlink.Link, links classLinks, p classtree.Policy) (bool, error) {
-	if (links.Out != 0) != (p.Egress != nil) || (links.In != 0) != (p.Ingress != nil) {
+// egressIntact and ingressIntact report whether what the endpoint's entry
+// names in the kernel for a direction is what the policy asks for, which may
+// be nothing. Only the endpoint's own links are inspected; orphans are
+// collected once, by the sweep after restore.
+func (s *classState) egressIntact(k classKey, index uint32, l *classtree.Limits) (bool, error) {
+	if index == 0 || l == nil {
+		return index == 0 && l == nil, nil
+	}
+	out, err := netlink.LinkByIndex(int(index))
+	if errors.As(err, &netlink.LinkNotFoundError{}) {
 		return false, nil
 	}
-	if p.Egress != nil {
-		out, err := netlink.LinkByIndex(int(links.Out))
-		if errors.As(err, &netlink.LinkNotFoundError{}) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		if out.Type() != "ifb" || out.Attrs().Alias != classAlias(k) || out.Attrs().Flags&net.FlagUp == 0 {
-			return false, nil
-		}
-		if ok, err := hasTree(out, netlink.HANDLE_ROOT, classtree.ClassID(0), *p.Egress); err != nil || !ok {
-			return ok, err
-		}
+	if err != nil {
+		return false, err
 	}
-	if p.Ingress != nil {
-		q, err := rootQdisc(dev)
-		if err != nil || !isClassRoot(q) {
-			return false, err
-		}
-		if err = ensureDefaultBand(dev); err != nil {
-			return false, err
-		}
-		for i, rate := range []uint64{p.Ingress.Default, p.Ingress.NorthSouth} {
-			band := links.In + uint32(i)
-			if ok, err := hasTree(dev, band, uint32(ingressMajor(band))<<16, classtree.Limits{Default: rate}); err != nil || !ok {
-				return ok, err
-			}
+	if out.Type() != "ifb" || out.Attrs().Alias != classAlias(k) || out.Attrs().Flags&net.FlagUp == 0 {
+		return false, nil
+	}
+	return hasTree(out, netlink.HANDLE_ROOT, classtree.ClassID(0), *l)
+}
+
+func (s *classState) ingressIntact(dev netlink.Link, first uint32, l *classtree.Limits) (bool, error) {
+	if first == 0 || l == nil {
+		return first == 0 && l == nil, nil
+	}
+	q, err := rootQdisc(dev)
+	if err != nil || !isClassRoot(q) {
+		return false, err
+	}
+	if err = ensureDefaultBand(dev); err != nil {
+		return false, err
+	}
+	for i, rate := range []uint64{l.Default, l.NorthSouth} {
+		band := first + uint32(i)
+		if ok, err := hasTree(dev, band, uint32(ingressMajor(band))<<16, classtree.Limits{Default: rate}); err != nil || !ok {
+			return ok, err
 		}
 	}
 	return true, nil

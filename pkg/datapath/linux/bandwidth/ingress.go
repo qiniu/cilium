@@ -93,6 +93,12 @@ func isIngressFq(q netlink.Qdisc) bool {
 	return sameFq(q, &ingressFq)
 }
 
+// foreignRoot reports whether the root qdisc of a veth is somebody else's: not
+// the kernel's default, our FQ or our class root. It is never replaced.
+func foreignRoot(q netlink.Qdisc) bool {
+	return q != nil && q.Attrs().Handle != 0 && !isIngressFq(q) && !isClassRoot(q)
+}
+
 func setupIngressFq(ifName string) error {
 	link, err := safenetlink.LinkByName(ifName)
 	if err != nil {
@@ -104,6 +110,9 @@ func setupIngressFq(ifName string) error {
 	}
 	if isClassRoot(q) {
 		return ensureDefaultBand(link)
+	}
+	if foreignRoot(q) {
+		return fmt.Errorf("foreign root %s on %s", q.Type(), ifName)
 	}
 	return ensureFq(link, ingressFq)
 }
