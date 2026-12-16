@@ -93,10 +93,26 @@ func isIngressFq(q netlink.Qdisc) bool {
 	return sameFq(q, &ingressFq)
 }
 
+// foreignRoot reports whether the root qdisc of a veth is somebody else's: not
+// the kernel's default, our FQ or our class root. It is never replaced.
+func foreignRoot(q netlink.Qdisc) bool {
+	return q != nil && q.Attrs().Handle != 0 && !isIngressFq(q) && !isClassRoot(q)
+}
+
 func setupIngressFq(ifName string) error {
 	link, err := safenetlink.LinkByName(ifName)
 	if err != nil {
 		return err
+	}
+	q, err := rootQdisc(link)
+	if err != nil {
+		return err
+	}
+	if isClassRoot(q) {
+		return ensureDefaultBand(link)
+	}
+	if foreignRoot(q) {
+		return fmt.Errorf("foreign root %s on %s", q.Type(), ifName)
 	}
 	return ensureFq(link, ingressFq)
 }
@@ -149,6 +165,9 @@ func removeAllIngressFq() error {
 // until then their limits may not have been read yet, and their programs are
 // the ones the previous run loaded, which still redirect to the devices.
 func (m *manager) ReleaseUnusedPacing() {
+	if err := m.sweepClasses(); err != nil {
+		m.params.Log.Warn("Cannot clean up unused class schedulers", logfields.Error, err)
+	}
 	if err := m.removeUnusedIfbs(); err != nil {
 		m.params.Log.Warn("Cannot remove the unused egress pacing devices",
 			logfields.Error, err)
