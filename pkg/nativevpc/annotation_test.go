@@ -48,8 +48,8 @@ func TestVNIFromPod(t *testing.T) {
 		{name: "valid with spaces", pod: pod(" 36 ", false), wantVNI: 36, wantRes: Valid},
 		{name: "max", pod: pod("16777215", false), wantVNI: MaxVNI, wantRes: Valid},
 		{name: "absent", pod: pod("<none>", false), wantRes: Absent},
-		{name: "empty", pod: pod("", false), wantRes: Absent},
-		{name: "blank", pod: pod("   ", false), wantRes: Absent},
+		{name: "empty", pod: pod("", false), wantRes: Invalid},
+		{name: "blank", pod: pod("   ", false), wantRes: Invalid},
 		{name: "nil pod", pod: nil, wantRes: Absent},
 		{name: "zero", pod: pod("0", false), wantRes: Invalid},
 		{name: "negative", pod: pod("-1", false), wantRes: Invalid},
@@ -144,18 +144,39 @@ func TestVNIFromPodForIP(t *testing.T) {
 		})
 	}
 
-	t.Run("attachment without a tunnel_key is Absent, not the primary VNI", func(t *testing.T) {
+	t.Run("unallocated IP cannot select plain scope", func(t *testing.T) {
+		_, res, err := VNIFromPodForIP(&slim_corev1.Pod{}, "192.0.2.12")
+		require.Error(t, err)
+		require.Equal(t, Absent, res)
+	})
+
+	t.Run("only a missing provider key selects plain scope", func(t *testing.T) {
 		p := &slim_corev1.Pod{ObjectMeta: slim_metav1.ObjectMeta{Annotations: map[string]string{
-			"ovn.kubernetes.io/ip_address":              "10.16.0.5",
-			"ovn.kubernetes.io/tunnel_key":              "36",
-			"net1.default.ovn.kubernetes.io/ip_address": "192.168.1.10",
+			"ovn.kubernetes.io/ip_address":                      "10.16.0.5",
+			"ovn.kubernetes.io/tunnel_key":                      "36",
+			"wz-vm-cu.kube-system.ovn.kubernetes.io/ip_address": "101.69.135.158",
 		}}}
-		vni, res, err := VNIFromPodForIP(p, "192.168.1.10")
+		vni, res, err := VNIFromPodForIP(p, "101.69.135.158")
 		require.Equal(t, Absent, res)
 		require.Zero(t, vni)
-		// The error names the key that is missing: the attachment's, not the
-		// primary one, which is present.
-		require.EqualError(t, err, `missing tunnel_key annotation "net1.default.ovn.kubernetes.io/tunnel_key"`)
+		require.NoError(t, err)
+
+		// The primary interface of the same pod stays in its VPC.
+		vni, res, _ = VNIFromPodForIP(p, "10.16.0.5")
+		require.Equal(t, Valid, res)
+		require.Equal(t, uint64(36), vni)
+
+		for _, raw := range []string{"", " \t", "0", "abc"} {
+			p.Annotations["wz-vm-cu.kube-system.ovn.kubernetes.io/tunnel_key"] = raw
+			_, res, err := VNIFromPodForIP(p, "101.69.135.158")
+			require.Error(t, err, "tunnel_key %q", raw)
+			require.Equal(t, Invalid, res)
+		}
+
+		p.Annotations["wz-vm-cu.kube-system.ovn.kubernetes.io/tunnel_key"] = "15"
+		vni, res, _ = VNIFromPodForIP(p, "101.69.135.158")
+		require.Equal(t, Valid, res)
+		require.Equal(t, uint64(15), vni)
 	})
 
 	t.Run("an address two VPCs share is refused, not guessed", func(t *testing.T) {

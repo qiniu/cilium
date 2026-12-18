@@ -17,6 +17,7 @@ import (
 
 	"github.com/cilium/cilium/pkg/identity"
 	"github.com/cilium/cilium/pkg/kvstore"
+	"github.com/cilium/cilium/pkg/option"
 	"github.com/cilium/cilium/pkg/source"
 )
 
@@ -52,6 +53,25 @@ func TestIPIdentitySynchronizerLocalFallbackVNI(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, ipc.deletes, 1)
 	require.Equal(t, KeyWithVNI("192.168.1.2", 36), ipc.deletes[0])
+}
+
+// A resolved zero VNI uses the plain key, including when native-vpc is enabled.
+func TestIPIdentitySynchronizerLocalFallbackZeroVNI(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	option.Config.EnableNativeVPC = true
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+
+	ipc := newLocalIPCacheSpy()
+	sync := newIPIdentitySynchronizer(hivetest.Logger(t), kvstore.SetupDummy(t, kvstore.DisabledBackendName), ipc)
+	params := &UpsertParams{IP: netip.MustParseAddr("101.69.135.158"), ID: identity.NumericIdentity(21929)}
+
+	require.NoError(t, sync.Upsert(t.Context(), params))
+	require.Len(t, ipc.upserts, 1)
+	require.Equal(t, "101.69.135.158", ipc.upserts[0].key)
+	require.Zero(t, ipc.upserts[0].id.Vni)
+
+	require.NoError(t, sync.Delete(t.Context(), "101.69.135.158", 0, "ns", "pod", 0))
+	require.Equal(t, []string{"101.69.135.158"}, ipc.deletes)
 }
 
 // TestIPIdentitySynchronizerKVStoreVNI verifies the kvstore-enabled path: the

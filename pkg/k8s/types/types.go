@@ -7,6 +7,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/cilium/cilium/api/v1/models"
+	"github.com/cilium/cilium/pkg/annotation"
 	v2 "github.com/cilium/cilium/pkg/k8s/apis/cilium.io/v2"
 	slim_metav1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/apis/meta/v1"
 )
@@ -57,6 +58,13 @@ func (in *CiliumEndpoint) DeepEqual(other *CiliumEndpoint) bool {
 	// attachment's CEP is replaced by a pod of the same name and the watcher
 	// sees only the merged Upsert.
 	if in.PodName() != other.PodName() {
+		return false
+	}
+
+	// A missing VNI selects the plain ipcache key. An empty value is invalid.
+	vni, present := in.Annotations[annotation.CiliumEndpointNativeVPCVNI]
+	otherVNI, otherPresent := other.Annotations[annotation.CiliumEndpointNativeVPCVNI]
+	if present != otherPresent || vni != otherVNI {
 		return false
 	}
 

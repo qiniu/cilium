@@ -710,16 +710,9 @@ func (k *K8sPodWatcher) updatePodHostData(oldPod, newPod *slim_corev1.Pod, oldPo
 		}
 	}
 
-	// In native-vpc mode every non-hostNetwork pod must carry a non-zero VNI
-	// (the tunnel key of its OVN VPC). A missing/zero VNI is an error: registering
-	// nothing under the plain-IP scheme would collide with overlapping VPC
-	// subnets. The endpoint-create path rejects such pods too; this guards
-	// already-running pods that cannot be re-created (e.g. created by an
-	// out-of-date kube-ovn before the tunnel_key backfill).
+	// A Pod can lose its key while the endpoint retains its VNI. Let the
+	// local endpoint or remote CEP publish plain addresses.
 	if option.Config.EnableNativeVPC && vni == 0 {
-		k.logger.Error("native-vpc pod is missing a valid tunnel_key annotation; skipping ipcache registration",
-			logfields.K8sPodName, newPod.Namespace+"/"+newPod.Name,
-		)
 		return nil
 	}
 

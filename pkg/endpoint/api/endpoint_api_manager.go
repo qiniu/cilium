@@ -177,6 +177,8 @@ func (m *endpointAPIManager) CreateEndpoint(ctx context.Context, epTemplate *mod
 	m.endpointCreations.NewCreateRequest(ep, cancel)
 	defer m.endpointCreations.EndCreateRequest(ep)
 	nativeVPCEnabled := option.Config.EnableNativeVPC && option.Config.NativeVPCVNIAnnotation != ""
+	// Only a successful scope lookup can authorize a plain pod endpoint.
+	noVPC := false
 	// The pod annotation is the single source of truth for the VNI. A value
 	// supplied through the API/CNI request is untrusted: it is only accepted if
 	// it matches what the annotation says (checked after the pod is fetched),
@@ -240,6 +242,7 @@ func (m *endpointAPIManager) CreateEndpoint(ctx context.Context, epTemplate *mod
 				if err != nil {
 					return invalidDataError(ep, err)
 				}
+				noVPC = parsedVNI == unsetVNI
 
 				if parsedVNI > 0 {
 					ep.VNIID = uint64(parsedVNI)
@@ -248,10 +251,6 @@ func (m *endpointAPIManager) CreateEndpoint(ctx context.Context, epTemplate *mod
 						logfields.VNIID, ep.VNIID,
 					)
 				} else {
-					// Only reachable for hostNetwork pods (parseVNIFromPod returns
-					// unsetVNI for them); any other missing/invalid VNI is an error
-					// propagated by parseVNIFromPod above. VNIID=0 keeps hostNetwork
-					// endpoints on the plain-IP scheme (they are not in any VPC).
 					ep.VNIID = 0
 				}
 			}
@@ -284,7 +283,7 @@ func (m *endpointAPIManager) CreateEndpoint(ctx context.Context, epTemplate *mod
 		}
 	}
 
-	if err := requireVNI(nativeVPCEnabled, ep.VNIID, ep.IsHost(), ep.K8sNamespaceAndPodNameIsSet(), pod); err != nil {
+	if err := requireVNI(nativeVPCEnabled && !noVPC, ep.VNIID, ep.IsHost(), ep.K8sNamespaceAndPodNameIsSet(), pod); err != nil {
 		return invalidDataError(ep, fmt.Errorf("native-vpc endpoint %s/%s: %w", ep.K8sNamespace, ep.K8sPodName, err))
 	}
 
@@ -592,19 +591,8 @@ func (m *endpointAPIManager) ModifyEndpointIdentityLabelsFromAPI(id string, add,
 
 const unsetVNI = int64(-1)
 
-// requireVNI enforces the native-vpc control-plane invariant: every endpoint
-// of a non-hostNetwork Kubernetes pod must have a VNI by the time it is
-// created.
-//
-// The VNI can only be read from the pod annotation. If the pod store and the
-// apiserver were both unavailable, the Kubernetes block of CreateEndpoint is
-// skipped with a warning, and the endpoint would otherwise be created on the
-// plain-IP scheme: registered under the bare "ipv4:" identifier (colliding
-// with the same IP in another VPC), without the VNI identity label, with
-// CONFIG(native_vpc_vni)=0 in bpf_lxc and without any VNI-scoped ipcache
-// entry. That is exactly the non-deterministic "partially reachable" state
-// this mode exists to prevent, so the endpoint is rejected instead and the CNI
-// ADD is retried by the kubelet.
+// requireVNI rejects unresolved pod metadata unless the parser already
+// confirmed plain scope. The kubelet can then retry CNI ADD.
 //
 // Endpoints that are not Kubernetes pods (host endpoint, ingress endpoint,
 // non-k8s workloads) are not in any VPC and keep VNI 0.
@@ -623,41 +611,16 @@ func requireVNI(nativeVPCEnabled bool, vni uint64, isHostEndpoint, isK8sPod bool
 	return fmt.Errorf("no VNI: the annotation %q was not applied", option.Config.NativeVPCVNIAnnotation)
 }
 
-// parseVNIFromPod extracts and validates the VNI from the Pod annotation using
-// the single shared decision table (pkg/nativevpc), so that endpoint creation,
-// endpoint restore and the pod watcher can never disagree about a pod's scope.
-//
-// It returns unsetVNI for hostNetwork pods (they use the host network stack
-// directly and are not part of any overlay network).
-//
-// ip is the endpoint's own address: a pod with multus attachments has one OVN
-// subnet, and therefore one tunnel_key annotation, per interface, so the VNI
-// must be read from the annotation of the provider that allocated this
-// endpoint's address and not from the primary interface's one.
-//
-// For any other pod a missing, empty, non-numeric, zero or out-of-range
-// tunnel_key annotation is an ERROR in native-vpc mode: the VPC of an OVN
-// subnet always carries a non-zero tunnel key (kube-ovn waits for it before
-// allocating pod IPs), so such a value means misconfiguration or an
-// out-of-date kube-ovn.
-// Rejecting the endpoint here is deliberate: silently degrading to the plain
-// IP scheme would collide with overlapping VPC subnets and cause
-// non-deterministic policy verdicts.
+// parseVNIFromPod returns unsetVNI for a matched interface without a key.
+// Unresolved addresses and malformed keys must not select plain scope.
 func parseVNIFromPod(pod *slim_corev1.Pod, ip string, logger *slog.Logger) (int64, error) {
 	vni, res, err := nativevpc.VNIFromPodForIP(pod, ip)
-	switch res {
-	case nativevpc.Disabled, nativevpc.HostNetwork:
-		logger.Debug("Skipping VNI for pod that is not in any VPC",
-			logfields.K8sPodName, pod.Namespace+"/"+pod.Name,
-		)
-		return unsetVNI, nil
-	case nativevpc.Absent:
-		// err names the key actually read: an attachment's provider key, not
-		// the configured primary annotation.
-		return 0, fmt.Errorf("native-vpc pod %s/%s is %w: a non-zero VNI is mandatory for every non-hostNetwork pod",
-			pod.Namespace, pod.Name, err)
-	case nativevpc.Invalid:
+	if err != nil {
 		return 0, fmt.Errorf("native-vpc pod %s/%s: %w", pod.Namespace, pod.Name, err)
+	}
+	if res != nativevpc.Valid {
+		logger.Debug("Using plain IP scope", logfields.K8sPodName, pod.Namespace+"/"+pod.Name)
+		return unsetVNI, nil
 	}
 	return int64(vni), nil
 }

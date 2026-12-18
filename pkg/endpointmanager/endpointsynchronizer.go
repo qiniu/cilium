@@ -401,27 +401,7 @@ func (epSync *EndpointSynchronizer) RunK8sCiliumEndpointSync(e *endpoint.Endpoin
 						Value: mdl,
 					},
 				}
-				// Backfill the native-vpc VNI annotation on pre-existing CEPs.
-				if vniAnnots := ciliumEndpointVNIAnnotations(e, mdl); len(vniAnnots) > 0 {
-					vniValue := vniAnnots[ciliumEndpointVNIAnnotation]
-					switch {
-					case localCEP == nil || localCEP.Annotations == nil:
-						// The annotations object does not exist (or is unknown):
-						// "add" on a missing parent member fails, so create the
-						// whole map. Nothing can be clobbered as it is empty.
-						replaceCEPStatus = append(replaceCEPStatus, k8s.JSONPatch{
-							OP:    "add",
-							Path:  "/metadata/annotations",
-							Value: vniAnnots,
-						})
-					case localCEP.Annotations[ciliumEndpointVNIAnnotation] != vniValue:
-						replaceCEPStatus = append(replaceCEPStatus, k8s.JSONPatch{
-							OP:    "add",
-							Path:  "/metadata/annotations/" + jsonPointerEscape(ciliumEndpointVNIAnnotation),
-							Value: vniValue,
-						})
-					}
-				}
+				replaceCEPStatus = append(replaceCEPStatus, vniAnnotationPatch(localCEP, ciliumEndpointVNIAnnotations(e, mdl))...)
 				var createStatusPatch []byte
 				createStatusPatch, err = json.Marshal(replaceCEPStatus)
 				if err != nil {
@@ -467,6 +447,33 @@ func (epSync *EndpointSynchronizer) RunK8sCiliumEndpointSync(e *endpoint.Endpoin
 				return deleteCEP(ctx, scopedLog, ciliumClient, e)
 			},
 		})
+}
+
+// vniAnnotationPatch returns the JSON-Patch operations that make the VNI
+// annotation of an existing CEP match vniAnnots: backfilled or corrected for an
+// endpoint in a VPC, removed for one in none (a CEP without the annotation is
+// what other nodes register in the plain scope, so a value left behind by a
+// previous owner of the CEP would put this endpoint in that owner's VPC).
+func vniAnnotationPatch(localCEP *cilium_v2.CiliumEndpoint, vniAnnots map[string]string) []k8s.JSONPatch {
+	path := "/metadata/annotations/" + jsonPointerEscape(ciliumEndpointVNIAnnotation)
+	vniValue, want := vniAnnots[ciliumEndpointVNIAnnotation]
+	switch {
+	case !want:
+		if localCEP == nil {
+			return nil
+		}
+		if _, stale := localCEP.Annotations[ciliumEndpointVNIAnnotation]; stale {
+			return []k8s.JSONPatch{{OP: "remove", Path: path}}
+		}
+	case localCEP == nil || localCEP.Annotations == nil:
+		// The annotations object does not exist (or is unknown): "add" on a
+		// missing parent member fails, so create the whole map. Nothing can
+		// be clobbered as it is empty.
+		return []k8s.JSONPatch{{OP: "add", Path: "/metadata/annotations", Value: vniAnnots}}
+	case localCEP.Annotations[ciliumEndpointVNIAnnotation] != vniValue:
+		return []k8s.JSONPatch{{OP: "add", Path: path, Value: vniValue}}
+	}
+	return nil
 }
 
 // ciliumEndpointVNIAnnotations returns the annotations to write on the CEP of

@@ -45,10 +45,7 @@ const (
 	// and authoritative, so it is the one signal that may reset an existing
 	// VPC scope to none.
 	HostNetwork
-	// Absent means the annotation is missing. kube-ovn guarantees a non-zero
-	// tunnel_key on every non-hostNetwork pod before CNI ADD, so this only
-	// happens for legacy pods, a stale pod object, or an error on the kube-ovn
-	// side.
+	// Absent means no key. A nil error confirms a unique address match.
 	Absent
 	// Invalid means the annotation is present but is 0, unparsable or out of
 	// range. It always violates the kube-ovn guarantee.
@@ -92,7 +89,7 @@ const (
 //
 // claimed reports whether kube-ovn allocated any address at all for this pod.
 // When it did and none of them is ip, the interface is not a kube-ovn one (a
-// vlan/macvlan attachment, say): it is in no VPC, and the caller must fail
+// macvlan attachment, say): it is in no VPC, and the caller must fail
 // closed rather than fall back to the primary network's annotation, which
 // would place the interface in a VPC it is not in.
 //
@@ -134,24 +131,9 @@ func VNIFromPod(pod *slim_corev1.Pod) (uint64, Result, error) {
 	return VNIFromPodForIP(pod, "")
 }
 
-// VNIFromPodForIP applies the native-vpc decision table to a pod and returns
-// the VNI (0 unless the result is Valid), the classification, and a
-// descriptive error for the Absent and Invalid cases. The Absent error names
-// the annotation that was read, which for an attachment is its provider's
-// key, not --native-vpc-vni-annotation.
-//
-// ip selects the interface: when it matches the address kube-ovn allocated for
-// a multus attachment, that attachment's provider-scoped tunnel_key is read,
-// otherwise the primary network's configured annotation is. An address kube-ovn
-// never allocated belongs to no VPC and yields Absent, and an address two of
-// the pod's interfaces share yields Invalid, so the caller fails closed either
-// way.
-//
-// Callers decide what to do with each result, but the direction is fixed:
-// never merge a VPC endpoint into the plain (bare-IP) scope on Absent or
-// Invalid, because that is the direction that mixes two VPCs. Endpoint
-// creation rejects the pod, the running-state paths keep the last known VNI,
-// and the pod watcher skips registration.
+// VNIFromPodForIP selects the provider by address. A matched interface
+// without a key starts in plain scope. An existing endpoint keeps its VNI
+// if the key disappears. An unresolved address never authorizes fallback.
 func VNIFromPodForIP(pod *slim_corev1.Pod, ip string) (uint64, Result, error) {
 	if !option.Config.EnableNativeVPC || option.Config.NativeVPCVNIAnnotation == "" {
 		return 0, Disabled, nil
@@ -187,7 +169,10 @@ func VNIFromPodForIP(pod *slim_corev1.Pod, ip string) (uint64, Result, error) {
 		return 0, Absent, fmt.Errorf("missing a tunnel_key: address %s was not allocated by any kube-ovn provider of this pod", ip)
 	}
 	raw, ok := pod.Annotations[key]
-	if !ok || strings.TrimSpace(raw) == "" {
+	if !ok {
+		if len(providers) == 1 {
+			return 0, Absent, nil
+		}
 		return 0, Absent, fmt.Errorf("missing tunnel_key annotation %q", key)
 	}
 
