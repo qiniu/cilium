@@ -1,0 +1,63 @@
+name: External VIP ingress bandwidth
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/tests-vip-ingress-qos.yaml'
+      - 'contrib/vip-qos/**'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vip-ingress-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  vip-bandwidth:
+    name: Per-Service policing before DNAT
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      CLUSTER: vip-ci
+      PY_IMAGE: vipq/probe:local
+      METALLB_MANIFEST: .metallb/config/manifests/metallb-native.yaml
+    steps:
+      - name: Check out source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check out LB test fixture
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: metallb/metallb
+          ref: 942c2fe54a75ac6353d3099eeebff33b6b8fe3f0 # v0.15.2
+          sparse-checkout: config/manifests
+          path: .metallb
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run unit and privileged transaction tests
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y nftables
+          CGO_ENABLED=0 go test -c -mod=vendor -o /tmp/vip-qos.test ./contrib/vip-qos
+          sudo env PRIVILEGED_TESTS=1 /tmp/vip-qos.test -test.v
+      - name: Build controller and traffic probe
+        run: |
+          docker build -f contrib/vip-qos/Dockerfile -t vipq/controller:local .
+          docker build -t "$PY_IMAGE" - <<'EOF'
+          FROM python:3.13-slim
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends iperf3 iproute2 && rm -rf /var/lib/apt/lists/*
+          EOF
+      - name: Create the disposable two-node cluster
+        uses: helm/kind-action@ef37e7f390d99f746eb8b610417061a60e82a6cc # v1.14.0
+        with:
+          cluster_name: vip-ci
+          node_image: kindest/node:v1.35.1
+          config: contrib/vip-qos/test/ci-kind.yaml
+      - name: Check shared Service budget, shared VIP isolation and two ingress nodes
+        run: bash contrib/vip-qos/test/ci.sh

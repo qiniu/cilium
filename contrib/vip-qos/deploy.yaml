@@ -1,0 +1,70 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vip-ingress-qos
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vip-ingress-qos
+rules:
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vip-ingress-qos
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vip-ingress-qos
+subjects:
+  - kind: ServiceAccount
+    name: vip-ingress-qos
+    namespace: kube-system
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: vip-ingress-qos
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels: {app: vip-ingress-qos}
+  template:
+    metadata:
+      labels: {app: vip-ingress-qos}
+    spec:
+      serviceAccountName: vip-ingress-qos
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      nodeSelector: {kubernetes.io/os: linux}
+      tolerations: [{operator: Exists}]
+      containers:
+        - name: controller
+          image: vipq/controller:local
+          imagePullPolicy: IfNotPresent
+          command: [/usr/local/bin/vip-qos]
+          args: ["--ingress-nodes=$(INGRESS_NODES)", "--external-devices=$(EXTERNAL_DEVICES)", "--external-cidrs=$(EXTERNAL_CIDRS)"]
+          envFrom:
+            - configMapRef: {name: vip-ingress-qos}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef: {fieldPath: spec.nodeName}
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL], add: [NET_ADMIN]}
+          readinessProbe:
+            exec: {command: [test, -f, /run/vip-qos/ready]}
+            periodSeconds: 3
+          volumeMounts:
+            - {name: readiness, mountPath: /run/vip-qos}
+      volumes:
+        - name: readiness
+          emptyDir: {}
