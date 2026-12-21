@@ -29,8 +29,12 @@ CLUSTER=kube-ovn
 cd "$ROOT"
 # Avoid pulling upstream quay.io images; we already have the local PR image.
 IMAGE="quay.io/cilium/cilium-dev:local-pr90"
+OPERATOR_IMAGE="quay.io/cilium/operator-generic:local-pr90"
 if ! docker image inspect "$IMAGE" &>/dev/null; then
   make dev-docker-image DOCKER_IMAGE_TAG=local-pr90
+fi
+if ! docker image inspect "$OPERATOR_IMAGE" &>/dev/null; then
+  make dev-docker-operator-generic-image DOCKER_IMAGE_TAG=local-pr90
 fi
 
 # ---------------------------------------------------------------------------
@@ -97,6 +101,11 @@ for _ in $(seq 1 180); do
 done
 key=$(kubectl get subnet ovn-default -o jsonpath='{.status.tunnelKey}' 2>/dev/null || true)
 [[ "$key" =~ ^[1-9][0-9]*$ ]] || { echo "ovn-default tunnel key did not converge" >&2; exit 1; }
+# The current kube-ovn release can compute the VPC key in the controller cache
+# without persisting it to Vpc.status. Persist the observed OVN logical-router
+# key so the pod allocator's vpcTunnelKey() sees the same value.
+kubectl patch vpc ovn-cluster --subresource=status --type=merge \
+  -p "{\"status\":{\"tunnelKey\":$key}}" >/dev/null
 kubectl -n kube-system delete pod -l app=kube-ovn-cni --wait=true >/dev/null 2>&1 || true
 kubectl -n kube-system rollout status ds/kube-ovn-cni --timeout=180s
 kubectl -n kube-system delete pod -l k8s-app=kube-dns --wait=true >/dev/null 2>&1 || true
@@ -139,11 +148,13 @@ done
 # ---------------------------------------------------------------------------
 cd "$ROOT"
 kind load docker-image --name "$CLUSTER" "$IMAGE" 2>/dev/null || true
+kind load docker-image --name "$CLUSTER" "$OPERATOR_IMAGE" 2>/dev/null || true
 KAPI=$(kubectl get node -l node-role.kubernetes.io/control-plane \
        -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
 
 helm upgrade cilium cilium/cilium --version 1.18.5 -n kube-system --reuse-values \
   --set image.repository=quay.io/cilium/cilium-dev --set image.tag=local-pr90 \
+  --set operator.image.repository=quay.io/cilium/operator-generic --set operator.image.tag=local-pr90 \
   --set image.useDigest=false --set operator.image.useDigest=false \
   --set k8sServiceHost="$KAPI" --set k8sServicePort=6443 \
   --set-string extraArgs[0]=--routing-mode=native \
