@@ -72,6 +72,9 @@ rules:
   resources: [nodes,pods,services]
   verbs: [get, list, watch, patch]
 - apiGroups: ['']
+  resources: [nodes/status]
+  verbs: [get, patch, update]
+- apiGroups: ['']
   resources: [events,configmaps]
   verbs: [get, list, watch, create, patch, update]
 EOF
