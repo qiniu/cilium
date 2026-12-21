@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright Authors of Cilium
 
-// Package nativevpc holds the single interpretation of the kube-ovn
-// tunnel_key pod annotation for native-vpc mode.
+// Package nativevpc holds the native-vpc Pod annotation contracts: the
+// kube-ovn tunnel_key VNI annotation and the per-interface security group list
+// consumed by the Cilium identity/policy plane.
 //
 // The annotation is the single source of truth for the VNI of a pod, and it is
 // read on several planes: endpoint creation and restore (control plane), the

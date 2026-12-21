@@ -257,7 +257,7 @@ one identity, and a security group selecting them by label works across the
 subnets of the VPC. Endpoints of different VPCs never share an identity.
 
 Generic CNP selectors keep their normal label semantics. For example,
-``fromEndpoints: {sg: web}`` selects every identity carrying ``sg=web``;
+``fromEndpoints: {team: web}`` selects every identity carrying ``team=web``;
 Cilium does not silently add a VPC constraint. This is acceptable for the
 current deployment requirement because kube-ovn does not provide direct
 inter-VPC reachability; traffic between VPCs goes through an explicit
@@ -268,6 +268,205 @@ explicitly select ``io-cilium-native-vpc-vni: "<vpc tunnel key>"``. A subnet
 is not a policy scope of its own; select its pods by their labels instead.
 Future inter-VPC policy must explicitly model the interconnection gateway and
 both endpoint-side VNI scopes.
+
+Per-interface identity and security groups
+------------------------------------------
+
+A pod with multus attachments has one Cilium endpoint per network interface
+(``eth0``, ``net1``, and so on). Their Kubernetes labels come from the same
+Pod, so those labels alone cannot distinguish the interfaces. Native-vpc mode
+therefore injects Cilium-owned identity labels for both the interface and the
+security groups (CiliumNetworkPolicies) attached to that interface::
+
+    interface:io-cilium-native-vpc-interface=<ifname>
+    sg:io-cilium-sg-<sg-key>=true
+
+Interface identity
+~~~~~~~~~~~~~~~~~~
+
+The source of the interface label is ``interface``, the key is
+``io-cilium-native-vpc-interface``, and the value is the container-facing
+interface name from ``CNI_IFNAME`` (the endpoint's
+``ContainerInterfaceName``), for example ``eth0`` or ``net1``. It is neither
+the host-side veth name nor the NetworkAttachmentDefinition name. Cilium
+receives the value in the CNI ADD request, so it does not depend on multus'
+``network-status`` annotation, which multus only writes after all delegates
+return. Pod labels cannot override it: ``RemoveCiliumLabels`` strips
+``io-cilium-native-vpc-interface`` from Pod labels, and the endpoint's
+immutable CNI interface name always wins. Because the value is used in a
+Kubernetes label selector, the interface name must be a valid Kubernetes label
+value to match; secondary interfaces already must be DNS-1123 labels for their
+CiliumEndpoint names.
+
+Security group list annotation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The security group list for one interface is carried by a LAS-owned Pod
+annotation whose key is ``security-groups.las.qiniu.com/<ifname>``. Its value
+is a JSON array of stable security-group keys, not a native YAML/JSON array::
+
+    metadata:
+      annotations:
+        security-groups.las.qiniu.com/eth0: '["sg-main"]'
+        security-groups.las.qiniu.com/net1: '["sg-telecom","sg-web"]'
+        security-groups.las.qiniu.com/net2: '["sg-unicom"]'
+
+Each list element is the stable key of one security group and its corresponding
+CiliumNetworkPolicy. Cilium does not need to resolve an SG resource: it turns
+each element into one identity label and the LAS translator uses the same key
+when rendering the CNP. Keys are trimmed, de-duplicated and sorted before
+label construction, so list order does not affect the identity. An empty list
+(``[]``) means no SG is attached to that interface; a missing annotation has
+the same result. An annotation that is present but is not a valid JSON array of
+strings is an error.
+
+The key after ``io-cilium-sg-`` must be a stable label-safe identifier (for
+example a short SG ID, a normalized CNP name, or a stable hash), at most 46
+characters long. The length bound keeps the full label key and the ``any.``
+prefix added by a source-less CNP selector within Kubernetes' 63-character
+label-key limit. A display name that is longer or contains invalid characters
+must be mapped to a shorter stable key by LAS; both the annotation and the
+rendered CNP must use the same key.
+
+The annotation must be written by LAS or another trusted controller before the
+Pod's CNI ADD. It must be protected from workload owners (for example with a
+ValidatingAdmissionPolicy or RBAC), because it is a security-group membership
+input. Cilium cannot read it from Multus ``network-status`` during CNI ADD:
+multus writes that annotation only after all delegates return.
+
+Each endpoint gets the interface label plus one SG label per entry in its
+interface's list::
+
+    interface:io-cilium-native-vpc-interface=net1
+    sg:io-cilium-sg-sg-telecom=true
+    sg:io-cilium-sg-sg-web=true
+
+One label per SG is required. A single list-valued label such as
+``io-cilium-sg="sg-telecom,sg-web"`` cannot be matched by ordinary CNP label
+selectors, which compare the whole value and do not perform set membership.
+The SG labels are identity labels even when a label whitelist is configured,
+and Pod labels with the ``io-cilium-sg-`` prefix are stripped from Pod label
+imports so they cannot spoof SG membership.
+
+Rendering security groups as CNPs
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+LAS renders one CNP per SG (or an equivalent policy set) with an
+``endpointSelector`` that matches the SG identity label. For example, the SG
+key ``sg-web`` renders::
+
+    apiVersion: cilium.io/v2
+    kind: CiliumNetworkPolicy
+    metadata:
+      name: sg-web
+      namespace: default
+    spec:
+      endpointSelector:
+        matchLabels:
+          io-cilium-sg-sg-web: "true"
+      ingress:
+      - fromEndpoints:
+        - matchLabels:
+            io-cilium-sg-sg-client: "true"
+        toPorts:
+        - ports:
+          - port: "8080"
+            protocol: TCP
+
+The selector key without a source defaults to ``any:`` and matches the label
+source ``sg``. The source can be made explicit by using
+``sg:io-cilium-sg-<sg-key>``. A CNP that targets a specific NIC can additionally
+include ``io-cilium-native-vpc-interface: <ifname>``; a VPC-scoped SG can
+additionally include ``io-cilium-native-vpc-vni: "<vni>"``. Peer SG references
+in ``fromEndpoints``/``toEndpoints`` use the peer's SG label in the same way.
+
+If an interface is attached to multiple SGs, all of its SG labels are on the
+same endpoint and every rendered CNP for those SGs selects that endpoint. The
+effective policy is the union of the allow rules of all selected CNPs. An SG
+with no allowed peers in a direction must render an explicit empty peer list
+(``fromEndpoints: []`` or ``toEndpoints: []``) to enforce default deny; an
+empty ``ingress: []`` or ``egress: []`` value in a CNP does not by itself
+enable enforcement. Cilium deny rules take precedence globally, so SG
+templates should either be allow-list based or define deny semantics across
+multiple SG bindings explicitly.
+
+LAS should order updates around the annotation: create or update the CNP before
+adding an SG key to the Pod annotation, and remove the SG key from the Pod
+annotation before deleting the CNP. This ordering reduces, but does not remove,
+a window because CNP import, Pod watching, identity resolution and datapath
+regeneration are asynchronous. LAS must wait for the policy to be imported and
+the endpoint identity update to be realized before relying on the new SG; when
+removing an SG, it must wait for identity and datapath convergence before
+deleting the CNP. A persistent default-deny policy is required if a zero-window
+transition is needed. Cross-namespace SG references need a
+CiliumClusterwideNetworkPolicy or an explicit namespace selector; Cilium adds
+the CNP namespace filter by default.
+
+Lifecycle and compatibility
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* On endpoint creation, Cilium validates and parses the SG list for the
+  endpoint's ``CNI_IFNAME``. A malformed list rejects endpoint creation (CNI
+  ADD fails closed).
+* On restore, the persisted SG labels are kept if the Pod metadata is
+  unavailable; before the endpoint is exposed, a valid current Pod
+  annotation refreshes them. A malformed annotation keeps the last known SG
+  labels and logs an error.
+* On Pod annotation updates, the Pod watcher finds endpoints of the Pod by
+  interface name, replaces only labels from the ``sg`` source, and resolves a
+  new identity/CEP when the SG set changes. Removed SG labels are deleted, not
+  moved to ``Disabled``. A malformed new annotation leaves the previous labels
+  intact.
+* Disabling native-vpc removes SG identity labels restored from an earlier
+  run, just as it removes the interface and VNI dimensions.
+* A CNP that does not mention an SG or interface label keeps its normal
+  semantics and continues to select a matching Pod's endpoints. Existing CNPs
+  and single-interface Pods therefore remain compatible, and Pods without the
+  annotation get no SG labels.
+* Numeric identities are de-duplicated by the complete label set. An endpoint
+  with multiple SGs has one identity containing all its SG labels, not one
+  identity per SG. The identity dimensions are
+  ``(Pod labels, VNI, interface name, sorted SG set)``. A single-interface Pod
+  without SG bindings has no steady-state identity growth; multi-interface
+  Pods add one identity per distinct interface name, and changing an SG set
+  creates a new identity for that interface.
+* Older agents do not inject the interface or SG labels. Existing CNPs remain
+  compatible, but CNPs selecting SG labels only match endpoints on upgraded
+  agents. Upgrade all agents before enabling SG-based CNPs.
+* ``fromCIDR``/``toCIDR`` remain plain-IP prefixes in native-vpc mode and
+  cannot distinguish overlapping VPC addresses. In-cluster SG/NP references
+  should use the SG identity labels; CIDR rules are subject to the same
+  native-vpc CIDR boundary described below.
+
+Cilium native identity alignment
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The interface, VNI and security group dimensions are ordinary Cilium
+identity labels. The implementation does not introduce a new identity type,
+separate policy cache or custom datapath enforcement path: an endpoint still
+has one ``SecurityIdentity`` computed from its complete label set, and CNPs
+still match that identity through the native selector cache and policy map.
+
+* The identity key is the sorted complete label set::
+
+    (Pod labels, VNI, interface name, sorted SG set)
+
+  Two endpoints with the same complete set share one numeric identity; two
+  NICs of one Pod differ by their interface label, and one NIC with multiple
+  SGs remains one identity carrying multiple SG labels.
+* CNP ``endpointSelector``, ``fromEndpoints`` and ``toEndpoints`` use native
+  label selectors on the injected interface and SG labels. Multiple SG CNPs
+  selecting one endpoint compose through the existing allow-union and
+  deny-precedence rules.
+* When the SG set changes, Cilium replaces only the SG source labels and runs
+  the normal identity resolution, ipcache/CEP synchronization and endpoint
+  regeneration flow.
+
+The Security Group itself remains a LAS control-plane concept. LAS writes the
+per-interface SG list into the Pod annotation and renders one CNP per SG;
+Cilium only turns the annotation into native identity labels and enforces the
+resulting CNPs. This keeps the data plane and policy semantics aligned with
+Cilium's native endpoint identity design.
 
 CIDR/FQDN boundary
 ------------------
@@ -482,6 +681,9 @@ CNI ADD*, and gets its own endpoint, its own identity and its own
 ``bpf_lxc``. Policy therefore applies to it the same way it does to ``eth0`` -
 which is the point, since traffic entering through an EIP / VPC NAT gateway
 reaches the pod on the attached interface and never passes the primary one.
+A CNP selecting only Pod labels still applies to all interfaces of the Pod;
+per-interface security groups add the interface and SG identity labels
+described in `Per-interface identity and security groups`_.
 
 Each interface (``eth0``, ``net1``, ``net2``, and so on) independently uses
 its subnet's scope. A VPC endpoint publishes its non-zero VNI in the
@@ -549,6 +751,10 @@ What makes an attachment different from the primary interface:
   recreated under the same name still adopts its own object. The label sync
   asserts the same object with a JSON-Patch test on its UID, so an endpoint
   that never published a CiliumEndpoint cannot write to another pod's.
+* **Policy identity.** Every endpoint with a CNI interface name carries
+  ``interface:io-cilium-native-vpc-interface=<CNI_IFNAME>``. This lets a CNP
+  select ``net1`` independently of ``eth0`` and the other attachments, while a
+  CNP without that key keeps selecting every interface of the Pod.
 * **Cache plane.** ``pod.Status.PodIPs`` carries the primary network's
   addresses only, so the pod watcher consults the endpoint that holds *those*
   addresses. An attachment's address reaches other nodes through its own
@@ -761,13 +967,16 @@ identity label, a CiliumEndpoint annotation, and endpoint-manager identifiers.
 |                                               | metadata is unavailable                          |
 +-----------------------------------------------+--------------------------------------------------+
 | ``pkg/endpoint/endpoint.go``                  | ``VNIID``, ``SyncVNIFromPodAnnotation`` decision |
-|                                               | table, VNI identity label add/remove             |
+|                                               | table, VNI/interface/SG identity labels          |
++-----------------------------------------------+--------------------------------------------------+
+| ``pkg/nativevpc/securitygroups.go``           | parses per-interface SG list annotation and      |
+|                                               | builds one identity label per SG                 |
 +-----------------------------------------------+--------------------------------------------------+
 | ``pkg/endpoint/identifiers.go``,              | ``vni-ipv4/6:<vni>:<ip>`` identifiers, mutually  |
 | ``pkg/endpoint/id/id.go``                     | exclusive with the bare ``ipv4:/ipv6:`` ones     |
 +-----------------------------------------------+--------------------------------------------------+
-| ``pkg/endpoint/restore.go``,                  | VNI re-read from the annotation on restore       |
-| ``daemon/cmd/endpoint_restore.go``            | before the endpoint is exposed                   |
+| ``pkg/endpoint/restore.go``,                  | VNI re-read from the annotation and interface    |
+| ``daemon/cmd/endpoint_restore.go``            | label restored before the endpoint is exposed    |
 +-----------------------------------------------+--------------------------------------------------+
 | ``pkg/endpointmanager/manager.go``            | aux identifier index + per-IP VNI index for the  |
 |                                               | explicit bare-IP fallback; compile-time          |
@@ -778,10 +987,10 @@ identity label, a CiliumEndpoint annotation, and endpoint-manager identifiers.
 +-----------------------------------------------+--------------------------------------------------+
 | ``pkg/k8s/factory_functions.go``              | CEP informer transform keeps the VNI annotation  |
 +-----------------------------------------------+--------------------------------------------------+
-| ``pkg/k8s/watchers/{pod,cilium_endpoint}.go`` | VNI-scoped ipcache registration/deletion         |
+| ``pkg/k8s/watchers/{pod,cilium_endpoint}.go`` | VNI ipcache and Pod SG reconciliation            |
 +-----------------------------------------------+--------------------------------------------------+
-| ``pkg/labels``, ``pkg/labelsfilter``,         | ``vni:io-cilium-native-vpc-vni`` is an identity  |
-| ``pkg/identity``                              | label and cannot be filtered out                 |
+| ``pkg/labels``, ``pkg/labelsfilter``,         | VNI, interface, and SG identity labels are       |
+| ``pkg/identity``                              | mandatory and cannot be filtered out             |
 +-----------------------------------------------+--------------------------------------------------+
 | ``pkg/option/config.go``                      | startup validation: annotation key required,     |
 |                                               | native routing required, CES rejected            |

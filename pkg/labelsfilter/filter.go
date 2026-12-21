@@ -35,6 +35,13 @@ const (
 	// tunnel_key is the VPC logical router key) and must never be demoted to
 	// an information label by --labels whitelist configuration.
 	vniLabelsPattern = labels.LabelSourceVNI + ":.*"
+	// interfaceLabelsPattern is the mandatory identity prefix for native-vpc:
+	// the per-interface identity label must never be demoted to an
+	// information label by --labels whitelist configuration.
+	interfaceLabelsPattern = labels.LabelSourceInterface + ":.*"
+	// sgLabelsPattern is the mandatory identity prefix for native-vpc security
+	// group membership labels.
+	sgLabelsPattern = labels.LabelSourceSG + ":.*"
 )
 
 // LabelPrefix is the cilium's representation of a container label.
@@ -195,13 +202,16 @@ func ParseLabelPrefixCfg(logger *slog.Logger, prefixes, nodePrefixes []string, f
 		}
 	}
 
-	// Native-vpc policy correctness requires VNI identity label to remain an identity
-	// label even in whitelist mode. Append the required prefixes to the final
-	// list for diagnostics/visibility; filterLabels below also hard-keeps the
-	// sources so an explicit ignore rule cannot override the invariant.
+	// Native-vpc policy correctness requires the VNI, interface and security
+	// group identity labels to remain identity labels even in whitelist mode.
+	// Append the required prefixes to the final list for diagnostics/visibility;
+	// filterLabels below also hard-keeps the sources so an explicit ignore rule
+	// cannot override the invariant.
 	if option.Config.EnableNativeVPC {
 		ensureLabelPrefix(cfg, reservedLabelsPattern)
 		ensureLabelPrefix(cfg, vniLabelsPattern)
+		ensureLabelPrefix(cfg, interfaceLabelsPattern)
+		ensureLabelPrefix(cfg, sgLabelsPattern)
 	}
 
 	validLabelPrefixes = cfg
@@ -233,7 +243,8 @@ type labelPrefixCfg struct {
 
 // ensureLabelPrefix appends an inclusive required prefix if it is not already
 // present. It is used for identity dimensions that policy correctness depends
-// on (reserved labels and, in native-vpc mode, the VNI identity label).
+// on (reserved labels and, in native-vpc mode, the VNI, interface and security
+// group identity labels).
 func ensureLabelPrefix(cfg *labelPrefixCfg, pattern string) {
 	for _, p := range cfg.LabelPrefixes {
 		if !p.Ignore && p.Source+":"+p.Prefix == pattern {
@@ -338,12 +349,14 @@ func (cfg *labelPrefixCfg) filterLabels(lbls labels.Labels) (identityLabels, inf
 	informationLabels = labels.Labels{}
 	for k, v := range lbls {
 		// Security invariants override user filtering. Reserved labels are
-		// always identity labels. In native-vpc mode the VNI identity label is equally
-		// mandatory: demoting it would merge equal-labeled endpoints from
-		// different VNIs into one numeric identity and make fromEndpoints
-		// VPC-blind even though the ipcache/datapath remain VNI-scoped.
+		// always identity labels. In native-vpc mode the VNI, interface and
+		// security group identity labels are equally mandatory: demoting them
+		// would merge endpoints from different VNIs, interfaces or security
+		// groups into one numeric identity even though policy must keep them
+		// separate.
 		if v.Source == labels.LabelSourceReserved ||
-			(option.Config.EnableNativeVPC && v.Source == labels.LabelSourceVNI) {
+			(option.Config.EnableNativeVPC && (v.Source == labels.LabelSourceVNI ||
+				v.Source == labels.LabelSourceInterface || v.Source == labels.LabelSourceSG)) {
 			identityLabels[k] = v
 			continue
 		}

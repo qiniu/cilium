@@ -18,6 +18,13 @@ func (e *Endpoint) GetContainerName() string {
 	return *cn
 }
 
+// GetContainerInterfaceName returns the container-facing interface name
+// supplied by the CNI plugin (CNI_IFNAME). It is immutable after endpoint
+// creation or restoration.
+func (e *Endpoint) GetContainerInterfaceName() string {
+	return e.containerIfName
+}
+
 // GetK8sPodName returns the name of the pod if the endpoint represents a
 // Kubernetes pod
 func (e *Endpoint) GetK8sPodName() string {

@@ -353,7 +353,8 @@ func (k *K8sPodWatcher) updateK8sPodV1(oldK8sPod, newK8sPod *slim_corev1.Pod) er
 	annoChangedPriority := !k8s.AnnotationsEqual([]string{bandwidth.Priority}, oldAnno, newAnno)
 	annoChangedNoTrack := !k8s.AnnotationsEqual([]string{annotation.NoTrack, annotation.NoTrackAlias}, oldAnno, newAnno)
 	annoChangedDisableSIP := !k8s.AnnotationsEqual([]string{annotation.DisableSourceIPVerification}, oldAnno, newAnno)
-	annotationsChanged := annoChangedBandwidth || annoChangedPriority || annoChangedNoTrack || annoChangedDisableSIP
+	annoChangedSecurityGroups := option.Config.EnableNativeVPC && nativevpc.SecurityGroupAnnotationsChanged(oldAnno, newAnno)
+	annotationsChanged := annoChangedBandwidth || annoChangedPriority || annoChangedNoTrack || annoChangedDisableSIP || annoChangedSecurityGroups
 
 	// Check label updates too.
 	oldK8sPodLabels, _ := labelsfilter.Filter(labels.Map2Labels(oldK8sPod.ObjectMeta.Labels, labels.LabelSourceK8s))
@@ -415,6 +416,24 @@ func (k *K8sPodWatcher) updateK8sPodV1(oldK8sPod, newK8sPod *slim_corev1.Pod) er
 		}
 
 		if annotationsChanged {
+			if annoChangedSecurityGroups {
+				updated, sgErr := updateEndpointSecurityGroupLabels(oldK8sPod, newK8sPod, podEP)
+				if sgErr != nil {
+					scopedLog.Warn(
+						"Unable to parse native-vpc security group annotation; keeping previous endpoint labels",
+						logfields.Error, sgErr,
+						logfields.EndpointID, podEP.GetID(),
+						logfields.ContainerInterface, podEP.GetContainerInterfaceName(),
+					)
+				} else if updated {
+					scopedLog.Debug(
+						"Updated native-vpc security group labels on pod update",
+						logfields.EndpointID, podEP.GetID(),
+						logfields.ContainerInterface, podEP.GetContainerInterfaceName(),
+					)
+				}
+			}
+
 			if annoChangedBandwidth || annoChangedPriority {
 				podEP.UpdateBandwidthPolicy(newK8sPod.Annotations)
 			}
@@ -459,6 +478,41 @@ func (k *K8sPodWatcher) updateK8sPodV1(oldK8sPod, newK8sPod *slim_corev1.Pod) er
 	}
 
 	return err
+}
+
+type securityGroupLabelUpdater interface {
+	GetContainerInterfaceName() string
+	UpdateSecurityGroupIdentityLabels(labels.Labels) bool
+	MarkNativeVPCSecurityGroupUpdate(*slim_corev1.Pod)
+}
+
+// updateEndpointSecurityGroupLabels reconciles the SG identity labels of one
+// endpoint after a Pod annotation update. The annotation is keyed by the
+// endpoint's container interface name. Only the SG label source is replaced;
+// labels from Kubernetes, VNI and interface sources are untouched. A malformed
+// new annotation returns an error so the caller keeps the last known labels
+// instead of unprotecting the interface.
+func updateEndpointSecurityGroupLabels(oldPod, newPod *slim_corev1.Pod, ep securityGroupLabelUpdater) (bool, error) {
+	if !option.Config.EnableNativeVPC {
+		return false, nil
+	}
+
+	newLabels, _, err := nativevpc.SecurityGroupIdentityLabelsFromPod(newPod, ep.GetContainerInterfaceName())
+	if err != nil {
+		return false, err
+	}
+	oldLabels, _, oldErr := nativevpc.SecurityGroupIdentityLabelsFromPod(oldPod, ep.GetContainerInterfaceName())
+	if oldErr == nil && oldLabels.Equals(newLabels) {
+		return false, nil
+	}
+
+	// Mark the snapshot before changing labels so an in-flight metadata resolver
+	// cannot apply an older Pod after this watcher update.
+	ep.MarkNativeVPCSecurityGroupUpdate(newPod)
+	// The endpoint helper replaces only the SG label source and starts identity
+	// resolution when the set changes.
+	ep.UpdateSecurityGroupIdentityLabels(newLabels)
+	return true, nil
 }
 
 func realizePodAnnotationUpdate(podEP *endpoint.Endpoint) {

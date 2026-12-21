@@ -17,6 +17,7 @@ import (
 	k8sconst "github.com/cilium/cilium/pkg/k8s/apis/cilium.io"
 	slim_corev1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/api/core/v1"
 	slim_metav1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/apis/meta/v1"
+	"github.com/cilium/cilium/pkg/labels"
 )
 
 func TestServiceAndEndpoints(t *testing.T) {
@@ -579,6 +580,16 @@ func Test_filterPodLabels(t *testing.T) {
 				"app":                         "test",
 				"io.kubernetes.pod.namespace": "default",
 			},
+		},
+		{
+			name: "having cilium owned native-vpc interface label",
+			labels: map[string]string{
+				"app":                         "test",
+				"io.kubernetes.pod.namespace": "default",
+				labels.InterfaceKey:           "net1",
+				labels.SGKeyPrefix + "sg-a":   "true",
+			},
+			want: expectedLabels,
 		},
 	}
 	for _, tt := range tests {

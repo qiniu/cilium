@@ -176,6 +176,30 @@ const (
 	// being injected and collapse identities across VNIs.
 	VNIKey = "io-cilium-native-vpc-vni"
 
+	// LabelSourceInterface is the label source for the native-vpc interface
+	// identity label "interface:io-cilium-native-vpc-interface=<ifname>". It is
+	// injected from the CNI container interface name (CNI_IFNAME) so that a
+	// CiliumNetworkPolicy can select a single network interface of a Pod.
+	LabelSourceInterface = "interface"
+
+	// InterfaceKey is the internal label key used with LabelSourceInterface.
+	// The value is the container-facing interface name (for example "eth0" or
+	// "net1"), not the host-side veth name. Like VNIKey it is Cilium-owned so a
+	// Pod label cannot override the interface dimension of an identity.
+	InterfaceKey = "io-cilium-native-vpc-interface"
+
+	// LabelSourceSG is the label source for native-vpc security group
+	// identity labels of the form "sg:io-cilium-sg-<sg-key>=true". Each
+	// security group attached to a Pod interface gets its own label, so a CNP
+	// can select endpoints by security group without a list-valued label.
+	LabelSourceSG = "sg"
+
+	// SGKeyPrefix is the internal label key prefix used with LabelSourceSG. A
+	// security group key is added after this prefix; the resulting key must be
+	// usable by a source-less CNP selector ("any.<key>" must remain <= 63
+	// characters).
+	SGKeyPrefix = "io-cilium-sg-"
+
 	// LabelSourceReservedKeyPrefix is the prefix of a reserved label
 	LabelSourceReservedKeyPrefix = LabelSourceReserved + "."
 

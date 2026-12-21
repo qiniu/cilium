@@ -196,7 +196,8 @@ type nameLabelsGetter interface {
 func RemoveCiliumLabels(labels map[string]string) map[string]string {
 	res := map[string]string{}
 	for k, v := range labels {
-		if strings.HasPrefix(k, k8sconst.LabelPrefix) {
+		if strings.HasPrefix(k, k8sconst.LabelPrefix) || k == labelsPkg.InterfaceKey ||
+			strings.HasPrefix(k, labelsPkg.SGKeyPrefix) {
 			continue
 		}
 		res[k] = v

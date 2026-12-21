@@ -353,6 +353,12 @@ func (r *endpointRestorer) validateEndpoint(ep *endpoint.Endpoint) (valid bool, 
 					logfields.VNIID, ep.GetVNIID(),
 				)
 			}
+			if ep.SyncSecurityGroupLabelsFromPod(ep.GetPod()) {
+				r.logger.Info("Native-vpc security group labels refreshed from pod annotation on restore",
+					logfields.EndpointID, ep.ID,
+					logfields.K8sPodName, ep.GetK8sNamespaceAndPodName(),
+				)
+			}
 		}
 
 		// Initialize the endpoint's event queue because the following call to
