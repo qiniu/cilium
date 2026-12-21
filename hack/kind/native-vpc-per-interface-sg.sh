@@ -50,7 +50,54 @@ done
 # 3. Create the cluster (kube-ovn + cilium chaining + multus)
 # ---------------------------------------------------------------------------
 kind delete cluster --name "$CLUSTER" 2>/dev/null || true
-make kind-init kind-install-cilium-chaining-ipv4 kind-install-multus
+make kind-init
+
+# kube-ovn's generated CNI ClusterRole in this checkout is incomplete, but
+# kind-install waits for kube-ovn-cni before returning. Run the install in the
+# background and repair the role as soon as the chart creates it.
+make kind-install-cilium-chaining-ipv4 &
+KUBEOVN_MAKE_PID=$!
+for _ in $(seq 1 180); do
+  if kubectl get clusterrole system:kube-ovn-cni >/dev/null 2>&1; then
+    kubectl apply -f - >/dev/null <<'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: system:kube-ovn-cni
+rules:
+- apiGroups: [kubeovn.io]
+  resources: [vpcs,subnets,vlans,provider-networks,iptables-eips,ovn-eips]
+  verbs: [get, list, watch]
+- apiGroups: ['']
+  resources: [nodes,pods,services]
+  verbs: [get, list, watch, patch]
+- apiGroups: ['']
+  resources: [events,configmaps]
+  verbs: [get, list, watch, create, patch, update]
+EOF
+    kubectl -n kube-system delete pod -l app=kube-ovn-cni --wait=true >/dev/null 2>&1 || true
+    break
+  fi
+  sleep 1
+done
+if ! wait "$KUBEOVN_MAKE_PID"; then
+  echo "kube-ovn make target did not finish cleanly; recovering the ready control plane" >&2
+fi
+
+# Kube-OVN may create ovn-default before publishing the VPC tunnel key. Do not
+# start CNI/Pods until that status is observable; otherwise CNI returns
+# "tunnel key ... not observed" and the install target times out permanently.
+for _ in $(seq 1 180); do
+  key=$(kubectl get subnet ovn-default -o jsonpath='{.status.tunnelKey}' 2>/dev/null || true)
+  if [[ "$key" =~ ^[1-9][0-9]*$ ]]; then break; fi
+  sleep 1
+done
+key=$(kubectl get subnet ovn-default -o jsonpath='{.status.tunnelKey}' 2>/dev/null || true)
+[[ "$key" =~ ^[1-9][0-9]*$ ]] || { echo "ovn-default tunnel key did not converge" >&2; exit 1; }
+kubectl -n kube-system delete pod -l app=kube-ovn-cni --wait=true >/dev/null 2>&1 || true
+kubectl -n kube-system rollout status ds/kube-ovn-cni --timeout=180s
+kubectl -n kube-system delete pod -l k8s-app=kube-dns --wait=true >/dev/null 2>&1 || true
+kubectl -n kube-system rollout status deploy/coredns --timeout=180s
 
 # The thick Multus daemon keeps a per-process NAD cache and is unreliable when
 # a fresh test namespace is created. Replace it with thin Multus for this
@@ -63,6 +110,21 @@ kubectl -n kube-system rollout status ds/kube-multus-ds --timeout=180s
 # not understand (--enable-port).  Drop it.
 kubectl -n kube-system patch deploy kube-ovn-controller --type=json \
   -p='[{"op":"remove","path":"/spec/template/spec/containers/0/args/40"}]' 2>/dev/null || true
+
+# The kube-ovn CNI watches VPC objects in this release, but its generated
+# ClusterRole omits that read permission. Add the minimal permission before
+# waiting for the daemonset; otherwise the CNI loops forever and never creates
+# /run/openvswitch/kube-ovn-daemon.sock.
+kubectl apply -f - >/dev/null <<'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: system:kube-ovn-cni
+rules:
+- apiGroups: [kubeovn.io]
+  resources: [vpcs]
+  verbs: [get, list, watch]
+EOF
 
 # Wait for essential daemonsets
 for ds in cilium kube-ovn-cni ovs-ovn kube-multus-ds; do
