@@ -4,6 +4,7 @@
 package endpoint
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/cilium/hive/hivetest"
@@ -15,6 +16,17 @@ import (
 	"github.com/cilium/cilium/pkg/nativevpc"
 	"github.com/cilium/cilium/pkg/option"
 )
+
+func mustSGIdentityLabels(t *testing.T, sgs ...string) labels.Labels {
+	t.Helper()
+	lbls, err := nativevpc.SecurityGroupIdentityLabels(sgs)
+	require.NoError(t, err)
+	return lbls
+}
+
+func sgTestPod(annotations map[string]string) *slim_corev1.Pod {
+	return &slim_corev1.Pod{ObjectMeta: slim_metav1.ObjectMeta{Annotations: annotations}}
+}
 
 func TestSyncSecurityGroupLabelsFromPod(t *testing.T) {
 	prev := option.Config.EnableNativeVPC
@@ -92,6 +104,201 @@ func TestStaleSecurityGroupSnapshotDoesNotOverwriteWatcherUpdate(t *testing.T) {
 	require.False(t, ep.syncSecurityGroupLabelsFromPodAtRevision(podA, staleRevision))
 	require.Contains(t, ep.labels.OrchestrationIdentity, "io-cilium-sg-sg-b")
 	require.NotContains(t, ep.labels.OrchestrationIdentity, "io-cilium-sg-sg-a")
+}
+
+func TestAcceptNativeVPCPodSnapshot(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+
+	key := nativevpc.SecurityGroupAnnotationKey("net1")
+	podA := sgTestPod(map[string]string{key: `["sg-a"]`})
+	podB := sgTestPod(map[string]string{key: `["sg-b"]`})
+
+	newEP := func(t *testing.T) *Endpoint {
+		ep := &Endpoint{containerIfName: "net1", labels: labels.NewOpLabels()}
+		ep.logger.Store(hivetest.Logger(t))
+		require.True(t, ep.SyncSecurityGroupLabelsFromPod(podA))
+		ep.SetPod(podA)
+		return ep
+	}
+
+	t.Run("newer resolver snapshot is accepted without a watcher update", func(t *testing.T) {
+		ep := newEP(t)
+		startRev := ep.getNativeVPCSGRevision()
+		require.True(t, ep.acceptNativeVPCPodSnapshot(podB, startRev))
+		require.Equal(t, podB, ep.GetPod())
+	})
+
+	t.Run("stale snapshot is rejected after a watcher update", func(t *testing.T) {
+		ep := newEP(t)
+		staleRev := ep.getNativeVPCSGRevision()
+		ep.MarkNativeVPCSecurityGroupUpdate(podB)
+		require.True(t, ep.SyncSecurityGroupLabelsFromPod(podB))
+
+		require.False(t, ep.acceptNativeVPCPodSnapshot(podA, staleRev))
+		require.Equal(t, podB, ep.GetPod())
+		require.Contains(t, ep.labels.OrchestrationIdentity, labels.SGKeyPrefix+"sg-b")
+		require.NotContains(t, ep.labels.OrchestrationIdentity, labels.SGKeyPrefix+"sg-a")
+	})
+
+	t.Run("snapshot matching the watcher SG assignment is accepted", func(t *testing.T) {
+		ep := newEP(t)
+		staleRev := ep.getNativeVPCSGRevision()
+		ep.MarkNativeVPCSecurityGroupUpdate(podB)
+		require.True(t, ep.SyncSecurityGroupLabelsFromPod(podB))
+
+		require.True(t, ep.acceptNativeVPCPodSnapshot(podB, staleRev))
+		require.Equal(t, podB, ep.GetPod())
+	})
+}
+
+func TestApplyNativeVPCMetadataLabels(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+
+	key := nativevpc.SecurityGroupAnnotationKey("net1")
+	podA := sgTestPod(map[string]string{key: `["sg-a"]`})
+	podC := sgTestPod(map[string]string{key: `["sg-c"]`})
+	ep := &Endpoint{containerIfName: "net1", labels: labels.NewOpLabels()}
+	ep.logger.Store(hivetest.Logger(t))
+	require.True(t, ep.SyncSecurityGroupLabelsFromPod(podA))
+	ep.SetPod(podA)
+
+	// A valid snapshot fetched after the initial validation applies sg-b.
+	startRev := ep.getNativeVPCSGRevision()
+	sgB := mustSGIdentityLabels(t, "sg-b")
+	ep.unconditionalLock()
+	applied, current, changed := ep.applyNativeVPCMetadataLabelsLocked(sgB, nil, startRev)
+	ep.unlock()
+	require.True(t, applied)
+	require.True(t, changed)
+	require.Equal(t, sgB, current)
+	require.Contains(t, ep.labels.OrchestrationIdentity, labels.SGKeyPrefix+"sg-b")
+
+	// A malformed refetch keeps the last validated SG labels.
+	startRev = ep.getNativeVPCSGRevision()
+	ep.unconditionalLock()
+	applied, current, changed = ep.applyNativeVPCMetadataLabelsLocked(nil, errors.New("malformed annotation"), startRev)
+	ep.unlock()
+	require.False(t, applied)
+	require.False(t, changed)
+	require.Equal(t, sgB, current)
+
+	// A watcher update that landed after the resolver started must not be
+	// overwritten by the resolver's older snapshot.
+	staleRev := ep.getNativeVPCSGRevision()
+	ep.MarkNativeVPCSecurityGroupUpdate(podC)
+	require.True(t, ep.SyncSecurityGroupLabelsFromPod(podC))
+	sgA := mustSGIdentityLabels(t, "sg-a")
+	ep.unconditionalLock()
+	applied, current, changed = ep.applyNativeVPCMetadataLabelsLocked(sgA, nil, staleRev)
+	ep.unlock()
+	require.False(t, applied)
+	require.False(t, changed)
+	require.Equal(t, mustSGIdentityLabels(t, "sg-c"), current)
+	require.Contains(t, ep.labels.OrchestrationIdentity, labels.SGKeyPrefix+"sg-c")
+	require.NotContains(t, ep.labels.OrchestrationIdentity, labels.SGKeyPrefix+"sg-a")
+}
+
+func TestNativeVPCOwnedCustomLabelsAreCleaned(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+
+	ep := &Endpoint{containerIfName: "net1", labels: labels.NewOpLabels()}
+	ep.logger.Store(hivetest.Logger(t))
+	sgKey := labels.SGKeyPrefix + "sg-a"
+	// Simulate labels written through the endpoint API while native-vpc was
+	// disabled: they land in Custom and would otherwise survive enablement.
+	ep.labels.Custom[sgKey] = labels.NewLabel(sgKey, "true", labels.LabelSourceK8s)
+	ep.labels.Custom[labels.InterfaceKey] = labels.NewLabel(labels.InterfaceKey, "eth0", labels.LabelSourceK8s)
+	ep.labels.Custom[labels.VNIKey] = labels.NewLabel(labels.VNIKey, "99", labels.LabelSourceK8s)
+	ep.labels.OrchestrationIdentity[sgKey] = labels.NewLabel(sgKey, "true", labels.LabelSourceK8s)
+	ep.labels.Disabled[sgKey] = labels.NewLabel(sgKey, "true", labels.LabelSourceK8s)
+
+	require.True(t, ep.SyncSecurityGroupLabelsFromPod(sgTestPod(nil)))
+	ep.unconditionalLock()
+	rev, _ := ep.syncInterfaceIdentityLabelLocked()
+	ep.unlock()
+	require.NotZero(t, rev)
+
+	require.Empty(t, ep.labels.Custom)
+	require.NotContains(t, ep.labels.Disabled, sgKey)
+	identityLabels := ep.labels.IdentityLabels()
+	require.NotContains(t, identityLabels, sgKey)
+	require.NotContains(t, identityLabels, labels.VNIKey)
+	require.Equal(t, "net1", identityLabels[labels.InterfaceKey].Value)
+}
+
+func TestRestoreCleansNativeVPCOwnedCustomLabels(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+
+	op := labels.NewOpLabels()
+	sgKey := labels.SGKeyPrefix + "sg-a"
+	op.Custom[sgKey] = labels.NewLabel(sgKey, "true", labels.LabelSourceK8s)
+	op.Custom[labels.InterfaceKey] = labels.NewLabel(labels.InterfaceKey, "eth0", labels.LabelSourceK8s)
+	op.Custom[labels.VNIKey] = labels.NewLabel(labels.VNIKey, "99", labels.LabelSourceK8s)
+	op.OrchestrationIdentity[sgKey] = labels.NewLabel(sgKey, "true", labels.LabelSourceSG)
+	op.Disabled[sgKey] = labels.NewLabel(sgKey, "true", labels.LabelSourceSG)
+
+	ep := &Endpoint{}
+	ep.fromSerializedEndpoint(&serializableEndpoint{ContainerIfName: "net1", Labels: op})
+
+	require.NotContains(t, ep.labels.Custom, sgKey)
+	require.NotContains(t, ep.labels.Custom, labels.InterfaceKey)
+	require.NotContains(t, ep.labels.Custom, labels.VNIKey)
+	require.Contains(t, ep.labels.OrchestrationIdentity, sgKey, "persisted SG labels remain restorable")
+	require.NotContains(t, ep.labels.Disabled, sgKey)
+	require.Equal(t, "net1", ep.labels.OrchestrationIdentity[labels.InterfaceKey].Value)
+}
+
+func TestProcessChangeRequestRejectsNativeVPCOwnedLabels(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+
+	managed := map[string]labels.Label{
+		"sg source":              labels.NewLabel(labels.SGKeyPrefix+"sg-unassigned", "true", labels.LabelSourceSG),
+		"sg key with k8s source": labels.NewLabel(labels.SGKeyPrefix+"sg-unassigned", "true", labels.LabelSourceK8s),
+		"interface key":          labels.NewLabel(labels.InterfaceKey, "eth0", labels.LabelSourceInterface),
+		"vni key":                labels.NewLabel(labels.VNIKey, "7", labels.LabelSourceVNI),
+	}
+	for name, lbl := range managed {
+		t.Run(name, func(t *testing.T) {
+			ep := &Endpoint{containerIfName: "net1", labels: labels.NewOpLabels()}
+			ep.logger.Store(hivetest.Logger(t))
+			newLabels := labels.NewOpLabels()
+			newLabels.OrchestrationIdentity[lbl.Key] = lbl
+			_, err := ep.ProcessChangeRequest(&Endpoint{labels: newLabels}, false)
+			require.ErrorContains(t, err, "managed by Cilium")
+			require.NotContains(t, ep.labels.OrchestrationIdentity, lbl.Key)
+		})
+	}
+
+	t.Run("PATCH preserves existing native-vpc identities", func(t *testing.T) {
+		ep := &Endpoint{containerIfName: "net1", labels: labels.NewOpLabels()}
+		ep.logger.Store(hivetest.Logger(t))
+		ep.VNIID = 7
+		sgKey := labels.SGKeyPrefix + "sg-a"
+		ep.labels.OrchestrationIdentity[labels.InterfaceKey] = labels.NewLabel(labels.InterfaceKey, "net1", labels.LabelSourceInterface)
+		ep.labels.OrchestrationIdentity[labels.VNIKey] = labels.NewLabel(labels.VNIKey, "7", labels.LabelSourceVNI)
+		ep.labels.OrchestrationIdentity[sgKey] = labels.NewLabel(sgKey, "true", labels.LabelSourceSG)
+		ep.labels.OrchestrationIdentity["app"] = labels.NewLabel("app", "web", labels.LabelSourceK8s)
+
+		newLabels := labels.NewOpLabels()
+		newLabels.OrchestrationIdentity["app"] = labels.NewLabel("app", "web", labels.LabelSourceK8s)
+		reason, err := ep.ProcessChangeRequest(&Endpoint{labels: newLabels}, false)
+		require.NoError(t, err)
+		require.Empty(t, reason)
+		identityLabels := ep.labels.IdentityLabels()
+		require.Contains(t, identityLabels, sgKey)
+		require.Equal(t, "net1", identityLabels[labels.InterfaceKey].Value)
+		require.Equal(t, "7", identityLabels[labels.VNIKey].Value)
+	})
 }
 
 func TestMetadataRetryKeepsNativeVPCIdentityLabels(t *testing.T) {

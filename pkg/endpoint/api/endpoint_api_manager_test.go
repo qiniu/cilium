@@ -14,14 +14,41 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
+	endpointapi "github.com/cilium/cilium/api/v1/server/restapi/endpoint"
 	"github.com/cilium/cilium/pkg/endpoint"
 	endpointmetadata "github.com/cilium/cilium/pkg/endpoint/metadata"
 	slim_corev1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/api/core/v1"
 	slim_metav1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/apis/meta/v1"
+	"github.com/cilium/cilium/pkg/labels"
 	"github.com/cilium/cilium/pkg/labelsfilter"
 	"github.com/cilium/cilium/pkg/option"
 	"github.com/cilium/cilium/pkg/time"
 )
+
+func TestModifyEndpointIdentityLabelsFromAPIRejectsNativeVPCOwnedLabels(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+
+	m := &endpointAPIManager{}
+	managed := []labels.Label{
+		labels.NewLabel(labels.SGKeyPrefix+"sg-unassigned", "true", labels.LabelSourceSG),
+		labels.NewLabel(labels.SGKeyPrefix+"sg-unassigned", "true", labels.LabelSourceK8s),
+		labels.NewLabel(labels.InterfaceKey, "eth0", labels.LabelSourceInterface),
+		labels.NewLabel(labels.VNIKey, "7", labels.LabelSourceVNI),
+	}
+	for _, lbl := range managed {
+		lbls := labels.Labels{lbl.Key: lbl}
+
+		code, err := m.ModifyEndpointIdentityLabelsFromAPI("1", lbls, nil)
+		require.ErrorContains(t, err, "managed by Cilium")
+		require.Equal(t, endpointapi.PatchEndpointIDLabelsUpdateFailedCode, code)
+
+		code, err = m.ModifyEndpointIdentityLabelsFromAPI("1", nil, lbls)
+		require.ErrorContains(t, err, "managed by Cilium")
+		require.Equal(t, endpointapi.PatchEndpointIDLabelsUpdateFailedCode, code)
+	}
+}
 
 func TestHandleOutdatedPodInformer(t *testing.T) {
 	defer func(current time.Duration) { handleOutdatedPodInformerRetryPeriod = current }(handleOutdatedPodInformerRetryPeriod)

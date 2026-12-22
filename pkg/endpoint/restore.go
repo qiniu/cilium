@@ -651,23 +651,36 @@ func (ep *Endpoint) fromSerializedEndpoint(r *serializableEndpoint) {
 			ep.labels.OrchestrationIdentity = labels.Labels{}
 		}
 		ep.labels.OrchestrationIdentity[labels.InterfaceKey] = interfaceIdentityLabels(ep.containerIfName)[labels.InterfaceKey]
-		delete(ep.labels.Disabled, labels.InterfaceKey)
 	} else {
 		delete(ep.labels.OrchestrationIdentity, labels.InterfaceKey)
-		delete(ep.labels.Disabled, labels.InterfaceKey)
 	}
 	// Security group labels are another native-vpc identity dimension. They
 	// are restored while the mode is enabled and refreshed from the Pod
 	// annotation after restore; disabling the mode drops them deterministically.
 	if !option.Config.EnableNativeVPC {
 		for key, lbl := range ep.labels.OrchestrationIdentity {
-			if lbl.Source == labels.LabelSourceSG {
+			if lbl.Source == labels.LabelSourceSG || strings.HasPrefix(key, labels.SGKeyPrefix) {
 				delete(ep.labels.OrchestrationIdentity, key)
 			}
 		}
-		for key, lbl := range ep.labels.Disabled {
-			if lbl.Source == labels.LabelSourceSG {
+	}
+	if option.Config.EnableNativeVPC {
+		// Cilium-owned native-vpc labels can never come from Custom or carry a
+		// foreign source. A label added via the endpoint API while native-vpc was
+		// disabled must not survive enablement and keep contributing to the
+		// identity after reconciliation.
+		ep.cleanNativeVPCOwnedLabelConflicts()
+	} else {
+		// Disabled tombstones or Custom entries for owned keys must not survive a
+		// downgrade and block a later re-enable.
+		for key := range ep.labels.Disabled {
+			if isNativeVPCOwnedIdentityKey(key) {
 				delete(ep.labels.Disabled, key)
+			}
+		}
+		for key := range ep.labels.Custom {
+			if isNativeVPCOwnedIdentityKey(key) {
+				delete(ep.labels.Custom, key)
 			}
 		}
 	}

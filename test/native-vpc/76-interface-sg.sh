@@ -17,6 +17,9 @@
 #
 #   ./76-interface-sg.sh
 #
+# Exits 77 (skip) when Multus is not installed so a caller can distinguish an
+# unexecuted test from a passing run.
+#
 # CLIENT_IMAGE/SERVER_IMAGE may override the default busybox image.
 set -euo pipefail
 cd "$(dirname "$0")" && source ./lib.sh
@@ -36,8 +39,8 @@ GATEWAY_NET1=10.203.1.1
 GATEWAY_NET2=10.203.2.1
 
 if ! kubectl get crd network-attachment-definitions.k8s.cni.cncf.io >/dev/null 2>&1; then
-  warn "multus is not installed: skipping per-interface SG E2E"
-  exit 0
+  echo "SKIP: Multus CRD network-attachment-definitions.k8s.cni.cncf.io is not installed; per-interface SG E2E was not run" >&2
+  exit 77
 fi
 if [[ -z "$NODE" || -z "$AGENT" ]]; then
   fail "no Cilium agent found on the test node"

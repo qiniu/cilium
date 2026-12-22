@@ -78,7 +78,8 @@ This test exercises the per-interface security group contract with Multus PTP
 attachments and three endpoints per Pod (``eth0``, ``net1``, ``net2``). It
 requires the Multus CRD and the ``ptp``/``host-local`` CNI plugins on the test
 node; it is kept outside ``run-all.sh`` because the main overlap fixture does
-not require Multus PTP.
+not require Multus PTP. If Multus is not installed the script exits with status
+77 (skip) instead of reporting a passing run.
 
 - the Pods start with no ``security-groups.las.qiniu.com/<ifname>``
   annotations and therefore no SG labels;

@@ -392,15 +392,22 @@ multiple SG bindings explicitly.
 
 LAS should order updates around the annotation: create or update the CNP before
 adding an SG key to the Pod annotation, and remove the SG key from the Pod
-annotation before deleting the CNP. This ordering reduces, but does not remove,
-a window because CNP import, Pod watching, identity resolution and datapath
-regeneration are asynchronous. LAS must wait for the policy to be imported and
-the endpoint identity update to be realized before relying on the new SG; when
-removing an SG, it must wait for identity and datapath convergence before
-deleting the CNP. A persistent default-deny policy is required if a zero-window
-transition is needed. Cross-namespace SG references need a
-CiliumClusterwideNetworkPolicy or an explicit namespace selector; Cilium adds
-the CNP namespace filter by default.
+annotation before deleting the CNP. API write ordering alone is not enough:
+CNP import, Pod watching, identity resolution and datapath regeneration run
+asynchronously. A CNP already selects the interface by its SG label, but a
+newly written CNP is enforced on that interface only after the policy has been
+imported by the agent and the selected endpoint has regenerated its policy
+map; likewise, writing the annotation does not mean the endpoint identity and
+datapath have converged.
+
+For a transition without an unprotected window, LAS must wait for two
+barriers. Before adding an SG to the annotation, wait until the enforcing CNP
+has been imported and realized on the target endpoints. After removing an SG
+from the annotation, wait until the endpoint identity and datapath no longer
+select the removed SG before deleting the CNP. If LAS cannot observe these
+barriers, keep a persistent default-deny policy. Cross-namespace SG references
+need a CiliumClusterwideNetworkPolicy or an explicit namespace selector;
+Cilium adds the CNP namespace filter by default.
 
 Lifecycle and compatibility
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
