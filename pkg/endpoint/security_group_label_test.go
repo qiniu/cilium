@@ -5,6 +5,7 @@ package endpoint
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -215,6 +216,7 @@ func TestNativeVPCSGUpdateConcurrentAccess(t *testing.T) {
 	ep.logger.Store(hivetest.Logger(t))
 	require.True(t, ep.SyncSecurityGroupLabelsFromPod(podA))
 	ep.SetPod(podA)
+	startRev := ep.getNativeVPCSGRevision()
 
 	var wg sync.WaitGroup
 	start := make(chan struct{})
@@ -224,9 +226,13 @@ func TestNativeVPCSGUpdateConcurrentAccess(t *testing.T) {
 			defer wg.Done()
 			<-start
 			for j := range 200 {
-				ep.MarkNativeVPCSecurityGroupUpdate(podB)
+				pod := podB
 				if j%2 == 0 {
-					ep.SyncSecurityGroupLabelsFromPod(podB)
+					pod = podA
+				}
+				ep.MarkNativeVPCSecurityGroupUpdate(pod)
+				if j%3 == 0 {
+					ep.SyncSecurityGroupLabelsFromPod(pod)
 				}
 			}
 		}()
@@ -236,25 +242,34 @@ func TestNativeVPCSGUpdateConcurrentAccess(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			for range 200 {
+			for j := range 200 {
 				pod, rev := ep.getPodAndNativeVPCSGRevision()
-				if pod == nil {
-					continue
+				if pod != nil {
+					_ = ep.acceptNativeVPCPodSnapshot(pod, rev)
+					_ = ep.syncSecurityGroupLabelsFromPodAtRevision(pod, rev)
 				}
-				_ = ep.acceptNativeVPCPodSnapshot(pod, rev)
-				_ = ep.syncSecurityGroupLabelsFromPodAtRevision(pod, rev)
+				if j%3 == 0 {
+					_ = ep.syncSecurityGroupLabelsFromPodAtRevision(podA, startRev)
+				}
 			}
 		}()
 	}
 	close(start)
 	wg.Wait()
 
-	// All writers install podB; a final reconciliation must leave the endpoint
-	// on sg-b regardless of the interleaving.
+	// A final reconciliation with podB must converge the endpoint to sg-b
+	// regardless of the interleaving.
 	_ = ep.SyncSecurityGroupLabelsFromPod(podB)
 	require.Contains(t, ep.labels.OrchestrationIdentity, labels.SGKeyPrefix+"sg-b")
 	require.NotContains(t, ep.labels.OrchestrationIdentity, labels.SGKeyPrefix+"sg-a")
-	require.NotContains(t, ep.labels.Custom, labels.SGKeyPrefix+"sg-b")
+	for key, lbl := range ep.labels.OrchestrationIdentity {
+		if strings.HasPrefix(key, labels.SGKeyPrefix) {
+			require.Equal(t, labels.LabelSourceSG, lbl.Source)
+		}
+	}
+	for key := range ep.labels.Custom {
+		require.False(t, isNativeVPCOwnedIdentityKey(key))
+	}
 }
 
 func TestNativeVPCOwnedCustomLabelsAreCleaned(t *testing.T) {
@@ -299,6 +314,10 @@ func TestRestoreCleansNativeVPCOwnedCustomLabels(t *testing.T) {
 	op.Custom[labels.VNIKey] = labels.NewLabel(labels.VNIKey, "99", labels.LabelSourceK8s)
 	op.OrchestrationIdentity[sgKey] = labels.NewLabel(sgKey, "true", labels.LabelSourceSG)
 	op.Disabled[sgKey] = labels.NewLabel(sgKey, "true", labels.LabelSourceSG)
+	foreignSG := labels.SGKeyPrefix + "sg-foreign"
+	op.OrchestrationIdentity[foreignSG] = labels.NewLabel(foreignSG, "true", labels.LabelSourceK8s)
+	op.OrchestrationIdentity[labels.VNIKey] = labels.NewLabel(labels.VNIKey, "7", labels.LabelSourceK8s)
+	op.Disabled[labels.VNIKey] = labels.NewLabel(labels.VNIKey, "7", labels.LabelSourceVNI)
 
 	ep := &Endpoint{}
 	ep.fromSerializedEndpoint(&serializableEndpoint{ContainerIfName: "net1", Labels: op})
@@ -308,6 +327,9 @@ func TestRestoreCleansNativeVPCOwnedCustomLabels(t *testing.T) {
 	require.NotContains(t, ep.labels.Custom, labels.VNIKey)
 	require.Contains(t, ep.labels.OrchestrationIdentity, sgKey, "persisted SG labels remain restorable")
 	require.NotContains(t, ep.labels.Disabled, sgKey)
+	require.NotContains(t, ep.labels.OrchestrationIdentity, foreignSG)
+	require.NotContains(t, ep.labels.OrchestrationIdentity, labels.VNIKey)
+	require.NotContains(t, ep.labels.Disabled, labels.VNIKey)
 	require.Equal(t, "net1", ep.labels.OrchestrationIdentity[labels.InterfaceKey].Value)
 }
 

@@ -79,6 +79,11 @@ agent_sg_parse_warnings() {
     | grep -c 'Unable to parse native-vpc security group annotation' || true
 }
 
+wait_for_pod_ready() {
+  local pod=$1 timeout=${2:-120}
+  kubectl -n "$NS" wait --for=condition=Ready "pod/$pod" --timeout="${timeout}s" >/dev/null 2>&1
+}
+
 wait_cep_labels() {
   local cep=$1
   shift
@@ -253,7 +258,7 @@ spec:
 EOF
 
 for pod in "$CLIENT" "$SERVER"; do
-  wait_for_pod "$NS" "$pod" 60 && pass "$pod is Running" || fail "$pod did not start"
+  wait_for_pod_ready "$pod" 120 && pass "$pod is Running and Ready" || fail "$pod did not become Ready"
 done
 
 CEPS=("$CLIENT" "$CLIENT.7.net1" "$CLIENT.7.net2" "$SERVER" "$SERVER.7.net1" "$SERVER.7.net2")
@@ -386,8 +391,15 @@ done
   && pass "agent rejected malformed SG annotation" || fail "agent did not process malformed SG annotation"
 labels_contain "$SERVER.7.net1" 'sg:io-cilium-sg-sg-server-net1=true' && pass "server net1 kept its previous SG label" || fail "server net1 lost its SG label"
 run_case "invalid annotation client net1 -> server net1:8080" net1 net1 8080 allow
+run_case "invalid annotation client net1 -> server net1:9090" net1 net1 9090 deny
+
+log "recovering from the malformed SG annotation"
+kubectl -n "$NS" annotate pod "$SERVER" --overwrite 'security-groups.las.qiniu.com/net1=["sg-server-net1","sg-server-extra"]' >/dev/null
+wait_cep_labels "$SERVER.7.net1" 'sg:io-cilium-sg-sg-server-extra=true' \
+  && pass "server net1 accepted a valid SG update after the malformed value" || fail "server net1 did not recover from malformed annotation"
 kubectl -n "$NS" annotate pod "$SERVER" --overwrite 'security-groups.las.qiniu.com/net1=["sg-server-net1"]' >/dev/null
-wait_cep_labels "$SERVER.7.net1" 'sg:io-cilium-sg-sg-server-net1=true' && pass "server net1 restored" || fail "server net1 restore failed"
+wait_cep_labels_absent "$SERVER.7.net1" 'sg:io-cilium-sg-sg-server-extra=true' \
+  && pass "server net1 restored its baseline SG list" || fail "server net1 did not restore its baseline SG list"
 
 log "restarting the Cilium agent"
 old_agent=$(cilium_pod_on_node "$NODE")

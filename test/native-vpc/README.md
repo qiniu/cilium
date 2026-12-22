@@ -72,7 +72,7 @@ another VPC's traffic.
 - vpc-a shows drops while vpc-c shows none, i.e. the verdicts are not mixed
   between VPCs that share addressing.
 
-**76-interface-sg.sh** (48 checks, standalone)
+**76-interface-sg.sh** (50 checks, standalone)
 
 This test exercises the per-interface security group contract with Multus PTP
 attachments and three endpoints per Pod (``eth0``, ``net1``, ``net2``). It
@@ -93,8 +93,8 @@ not require Multus PTP. If Multus is not installed the script exits with status
   including the union of two SGs on one interface and denial of cross-interface
   paths;
 - removing an SG from a Pod annotation removes its identity label and policy;
-- a malformed annotation is processed by the agent, kept fail-closed, and
-  preserves the last known SG labels;
+- a malformed annotation is processed by the agent, kept fail-closed (including
+  continued 9090 denial), and subsequent valid updates recover normally;
 - SG labels and policy survive a Cilium agent restart.
 
 Set ``CLIENT_IMAGE``/``SERVER_IMAGE`` to override the default busybox image
