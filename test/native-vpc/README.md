@@ -72,7 +72,7 @@ another VPC's traffic.
 - vpc-a shows drops while vpc-c shows none, i.e. the verdicts are not mixed
   between VPCs that share addressing.
 
-**76-interface-sg.sh** (41 checks, standalone)
+**76-interface-sg.sh** (48 checks, standalone)
 
 This test exercises the per-interface security group contract with Multus PTP
 attachments and three endpoints per Pod (``eth0``, ``net1``, ``net2``). It
@@ -81,16 +81,20 @@ node; it is kept outside ``run-all.sh`` because the main overlap fixture does
 not require Multus PTP. If Multus is not installed the script exits with status
 77 (skip) instead of reporting a passing run.
 
+- each endpoint carries its ``interface:io-cilium-native-vpc-interface=<ifname>``
+  identity label, and the CNPs select both interface and SG labels;
 - the Pods start with no ``security-groups.las.qiniu.com/<ifname>``
   annotations and therefore no SG labels;
 - baseline traffic works on same-interface and forced cross-interface paths;
 - adding a SG list annotation creates one
   ``sg:io-cilium-sg-<sg-key>=true`` identity label per SG/NP on the matching
   interface only;
-- CNPs selecting SG labels enforce the per-NIC policy matrix, including the
-  union of two SGs on one interface and denial of cross-interface paths;
+- CNPs selecting interface and SG labels enforce the per-NIC policy matrix,
+  including the union of two SGs on one interface and denial of cross-interface
+  paths;
 - removing an SG from a Pod annotation removes its identity label and policy;
-- a malformed annotation keeps the last known SG labels (fail closed);
+- a malformed annotation is processed by the agent, kept fail-closed, and
+  preserves the last known SG labels;
 - SG labels and policy survive a Cilium agent restart.
 
 Set ``CLIENT_IMAGE``/``SERVER_IMAGE`` to override the default busybox image

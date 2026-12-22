@@ -74,6 +74,11 @@ cep_labels() {
   kubectl -n "$NS" get cep "$1" -o jsonpath='{.status.identity.labels}' 2>/dev/null || echo '[]'
 }
 
+agent_sg_parse_warnings() {
+  kubectl -n "$CILIUM_NS" logs "$AGENT" -c cilium-agent 2>/dev/null \
+    | grep -c 'Unable to parse native-vpc security group annotation' || true
+}
+
 wait_cep_labels() {
   local cep=$1
   shift
@@ -261,6 +266,13 @@ for cep in "${CEPS[@]}"; do
   [[ $ok == 1 ]] && pass "CiliumEndpoint $cep exists" || fail "CiliumEndpoint $cep missing"
 done
 
+for spec in "$CLIENT:eth0" "$CLIENT.7.net1:net1" "$CLIENT.7.net2:net2" \
+            "$SERVER:eth0" "$SERVER.7.net1:net1" "$SERVER.7.net2:net2"; do
+  cep=${spec%%:*}; iface=${spec##*:}
+  wait_cep_labels "$cep" "interface:io-cilium-native-vpc-interface=$iface" \
+    && pass "$cep has interface label $iface" || fail "$cep missing interface label $iface"
+done
+
 for cep in "${CEPS[@]}"; do
   labels=$(cep_labels "$cep")
   if python3 -c 'import json,sys; sys.exit(0 if not any(x.startswith("sg:") for x in json.loads(sys.argv[1])) else 1)' "$labels"; then
@@ -292,10 +304,10 @@ kind: CiliumNetworkPolicy
 metadata: {name: sg-server-net1, namespace: multus-sg-e2e}
 spec:
   endpointSelector:
-    matchLabels: {io-cilium-sg-sg-server-net1: "true"}
+    matchLabels: {io-cilium-sg-sg-server-net1: "true", io-cilium-native-vpc-interface: net1}
   ingress:
     - fromEndpoints:
-        - matchLabels: {io-cilium-sg-sg-client-net1: "true"}
+        - matchLabels: {io-cilium-sg-sg-client-net1: "true", io-cilium-native-vpc-interface: net1}
       toPorts:
         - ports: [{port: "8080", protocol: TCP}]
 ---
@@ -304,10 +316,10 @@ kind: CiliumNetworkPolicy
 metadata: {name: sg-server-extra, namespace: multus-sg-e2e}
 spec:
   endpointSelector:
-    matchLabels: {io-cilium-sg-sg-server-extra: "true"}
+    matchLabels: {io-cilium-sg-sg-server-extra: "true", io-cilium-native-vpc-interface: net1}
   ingress:
     - fromEndpoints:
-        - matchLabels: {io-cilium-sg-sg-client-extra: "true"}
+        - matchLabels: {io-cilium-sg-sg-client-extra: "true", io-cilium-native-vpc-interface: net1}
       toPorts:
         - ports: [{port: "9090", protocol: TCP}]
 ---
@@ -316,10 +328,10 @@ kind: CiliumNetworkPolicy
 metadata: {name: sg-server-net2, namespace: multus-sg-e2e}
 spec:
   endpointSelector:
-    matchLabels: {io-cilium-sg-sg-server-net2: "true"}
+    matchLabels: {io-cilium-sg-sg-server-net2: "true", io-cilium-native-vpc-interface: net2}
   ingress:
     - fromEndpoints:
-        - matchLabels: {io-cilium-sg-sg-client-net2: "true"}
+        - matchLabels: {io-cilium-sg-sg-client-net2: "true", io-cilium-native-vpc-interface: net2}
       toPorts:
         - ports: [{port: "8080", protocol: TCP}]
 EOF
@@ -362,8 +374,16 @@ run_case "after removal client net1 -> server net1:8080" net1 net1 8080 allow
 run_case "after removal client net1 -> server net1:9090" net1 net1 9090 deny
 
 log "malformed SG annotation keeps the previous labels"
+warnings_before=$(agent_sg_parse_warnings)
 kubectl -n "$NS" annotate pod "$SERVER" --overwrite 'security-groups.las.qiniu.com/net1=["bad/key"]' >/dev/null
-sleep 2
+warnings_after=$warnings_before
+for _ in $(seq 1 30); do
+  warnings_after=$(agent_sg_parse_warnings)
+  if (( warnings_after > warnings_before )); then break; fi
+  sleep 1
+done
+(( warnings_after > warnings_before )) \
+  && pass "agent rejected malformed SG annotation" || fail "agent did not process malformed SG annotation"
 labels_contain "$SERVER.7.net1" 'sg:io-cilium-sg-sg-server-net1=true' && pass "server net1 kept its previous SG label" || fail "server net1 lost its SG label"
 run_case "invalid annotation client net1 -> server net1:8080" net1 net1 8080 allow
 kubectl -n "$NS" annotate pod "$SERVER" --overwrite 'security-groups.las.qiniu.com/net1=["sg-server-net1"]' >/dev/null

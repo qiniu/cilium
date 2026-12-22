@@ -139,7 +139,9 @@ func TestMetadataResolverDoesNotOverwriteWatcherSGUpdate(t *testing.T) {
 		return podA, &K8sMetadata{}, nil
 	})
 	require.ErrorContains(t, err, "stale pod metadata")
+	require.Equal(t, podB, ep.GetPod())
 	identityLabels := ep.labels.IdentityLabels()
+	require.Contains(t, identityLabels, labels.IDNameInit)
 	require.Contains(t, identityLabels, labels.SGKeyPrefix+"sg-b")
 	require.NotContains(t, identityLabels, labels.SGKeyPrefix+"sg-a")
 }

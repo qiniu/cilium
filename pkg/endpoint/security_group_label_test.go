@@ -5,6 +5,7 @@ package endpoint
 
 import (
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/cilium/hive/hivetest"
@@ -202,6 +203,60 @@ func TestApplyNativeVPCMetadataLabels(t *testing.T) {
 	require.NotContains(t, ep.labels.OrchestrationIdentity, labels.SGKeyPrefix+"sg-a")
 }
 
+func TestNativeVPCSGUpdateConcurrentAccess(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+
+	key := nativevpc.SecurityGroupAnnotationKey("net1")
+	podA := sgTestPod(map[string]string{key: `["sg-a"]`})
+	podB := sgTestPod(map[string]string{key: `["sg-b"]`})
+	ep := &Endpoint{containerIfName: "net1", labels: labels.NewOpLabels()}
+	ep.logger.Store(hivetest.Logger(t))
+	require.True(t, ep.SyncSecurityGroupLabelsFromPod(podA))
+	ep.SetPod(podA)
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for j := range 200 {
+				ep.MarkNativeVPCSecurityGroupUpdate(podB)
+				if j%2 == 0 {
+					ep.SyncSecurityGroupLabelsFromPod(podB)
+				}
+			}
+		}()
+	}
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 200 {
+				pod, rev := ep.getPodAndNativeVPCSGRevision()
+				if pod == nil {
+					continue
+				}
+				_ = ep.acceptNativeVPCPodSnapshot(pod, rev)
+				_ = ep.syncSecurityGroupLabelsFromPodAtRevision(pod, rev)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	// All writers install podB; a final reconciliation must leave the endpoint
+	// on sg-b regardless of the interleaving.
+	_ = ep.SyncSecurityGroupLabelsFromPod(podB)
+	require.Contains(t, ep.labels.OrchestrationIdentity, labels.SGKeyPrefix+"sg-b")
+	require.NotContains(t, ep.labels.OrchestrationIdentity, labels.SGKeyPrefix+"sg-a")
+	require.NotContains(t, ep.labels.Custom, labels.SGKeyPrefix+"sg-b")
+}
+
 func TestNativeVPCOwnedCustomLabelsAreCleaned(t *testing.T) {
 	prev := option.Config.EnableNativeVPC
 	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
@@ -254,6 +309,29 @@ func TestRestoreCleansNativeVPCOwnedCustomLabels(t *testing.T) {
 	require.Contains(t, ep.labels.OrchestrationIdentity, sgKey, "persisted SG labels remain restorable")
 	require.NotContains(t, ep.labels.Disabled, sgKey)
 	require.Equal(t, "net1", ep.labels.OrchestrationIdentity[labels.InterfaceKey].Value)
+}
+
+func TestRestoreCleansNativeVPCOwnedCustomLabelsWhenDisabled(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = false
+
+	op := labels.NewOpLabels()
+	sgKey := labels.SGKeyPrefix + "sg-a"
+	op.Custom[sgKey] = labels.NewLabel(sgKey, "true", labels.LabelSourceK8s)
+	op.Custom[labels.InterfaceKey] = labels.NewLabel(labels.InterfaceKey, "eth0", labels.LabelSourceK8s)
+	op.Custom[labels.VNIKey] = labels.NewLabel(labels.VNIKey, "99", labels.LabelSourceK8s)
+	op.OrchestrationIdentity[sgKey] = labels.NewLabel(sgKey, "true", labels.LabelSourceSG)
+	op.Disabled[sgKey] = labels.NewLabel(sgKey, "true", labels.LabelSourceSG)
+
+	ep := &Endpoint{}
+	ep.fromSerializedEndpoint(&serializableEndpoint{ContainerIfName: "net1", Labels: op})
+
+	require.NotContains(t, ep.labels.Custom, sgKey)
+	require.NotContains(t, ep.labels.Custom, labels.InterfaceKey)
+	require.NotContains(t, ep.labels.Custom, labels.VNIKey)
+	require.NotContains(t, ep.labels.OrchestrationIdentity, sgKey)
+	require.NotContains(t, ep.labels.Disabled, sgKey)
 }
 
 func TestProcessChangeRequestRejectsNativeVPCOwnedLabels(t *testing.T) {
@@ -340,6 +418,12 @@ func TestValidateNativeVPCIdentityLabels(t *testing.T) {
 		labels.NewLabel(labels.VNIKey, "1", labels.LabelSourceVNI),
 		labels.NewLabel(labels.InterfaceKey, "net1", labels.LabelSourceInterface),
 		labels.NewLabel(labels.SGKeyPrefix+"sg-a", "true", labels.LabelSourceSG),
+		labels.NewLabel(labels.VNIKey, "1", labels.LabelSourceK8s),
+		labels.NewLabel(labels.InterfaceKey, "net1", labels.LabelSourceK8s),
+		labels.NewLabel(labels.SGKeyPrefix+"sg-a", "true", labels.LabelSourceK8s),
+		labels.NewLabel("other", "value", labels.LabelSourceVNI),
+		labels.NewLabel("other", "value", labels.LabelSourceInterface),
+		labels.NewLabel("other", "value", labels.LabelSourceSG),
 	} {
 		require.Error(t, ValidateNativeVPCIdentityLabels(labels.Labels{label.Key: label}))
 	}

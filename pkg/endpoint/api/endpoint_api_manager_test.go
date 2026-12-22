@@ -50,6 +50,25 @@ func TestModifyEndpointIdentityLabelsFromAPIRejectsNativeVPCOwnedLabels(t *testi
 	}
 }
 
+func TestModifyEndpointIdentityLabelsFromAPIValidatesOwnedKeyBeforeFilter(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+
+	// A whitelist that excludes k8s would demote a k8s-sourced SG key to an
+	// information label. Raw inputs must still be rejected before filtering.
+	require.NoError(t, labelsfilter.ParseLabelPrefixCfg(hivetest.Logger(t), []string{"k8s:app"}, nil, ""))
+	t.Cleanup(func() {
+		require.NoError(t, labelsfilter.ParseLabelPrefixCfg(hivetest.Logger(t), nil, nil, ""))
+	})
+
+	m := &endpointAPIManager{}
+	lbl := labels.NewLabel(labels.SGKeyPrefix+"sg-unassigned", "true", labels.LabelSourceK8s)
+	code, err := m.ModifyEndpointIdentityLabelsFromAPI("1", labels.Labels{lbl.Key: lbl}, nil)
+	require.ErrorContains(t, err, "managed by Cilium")
+	require.Equal(t, endpointapi.PatchEndpointIDLabelsUpdateFailedCode, code)
+}
+
 func TestHandleOutdatedPodInformer(t *testing.T) {
 	defer func(current time.Duration) { handleOutdatedPodInformerRetryPeriod = current }(handleOutdatedPodInformerRetryPeriod)
 	handleOutdatedPodInformerRetryPeriod = 1 * time.Millisecond
