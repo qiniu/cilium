@@ -190,8 +190,8 @@ pod_annotations() {
   fi
   # The JSON network-selection form lets Multus pass distinct CNI_IFNAMEs
   # to the two delegates. `interface` is the NetworkSelectionElement field.
-  printf "    k8s.v1.cni.cncf.io/networks: '[{\"name\":\"%s/%s\",\"interface\":\"net1\"},{\"name\":\"%s/%s\",\"interface\":\"net2\"}]'\\n" \
-    "$NS" "$net1_provider" "$NS" "$net2_provider"
+  printf "    k8s.v1.cni.cncf.io/networks: '[{\"name\":\"%s\",\"namespace\":\"%s\",\"interface\":\"net1\"},{\"name\":\"%s\",\"namespace\":\"%s\",\"interface\":\"net2\"}]'\\n" \
+    "$net1_provider" "$NS" "$net2_provider" "$NS"
 }
 
 client_annotations=$(pod_annotations client "$CLIENT_NET1" "$CLIENT_NET2")
