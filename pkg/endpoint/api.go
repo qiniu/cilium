@@ -581,8 +581,33 @@ func (e *Endpoint) ProcessChangeRequest(newEp *Endpoint, validPatchTransitionSta
 		// no need to set changed here
 	}
 
+	identityLabels := newEp.labels.IdentityLabels()
+	if option.Config.EnableNativeVPC {
+		if err := ValidateNativeVPCIdentityLabels(identityLabels); err != nil {
+			return "", err
+		}
+	}
 	e.replaceInformationLabels(labels.LabelSourceAny, newEp.labels.OrchestrationInfo)
-	rev := e.replaceIdentityLabels(labels.LabelSourceAny, newEp.labels.IdentityLabels())
+	if option.Config.EnableNativeVPC {
+		if e.containerIfName != "" {
+			// containerIfName is immutable and owned by Cilium; a PATCH request
+			// cannot drop the interface dimension from the endpoint's identity.
+			identityLabels.MergeLabels(interfaceIdentityLabels(e.containerIfName))
+		}
+		if vni := e.GetVNIID(); vni > 0 {
+			// VNI is also Cilium-owned. A PATCH request must not remove the VPC
+			// dimension from the endpoint's identity.
+			identityLabels.MergeLabels(vniIdentityLabels(vni))
+		}
+		for key, lbl := range e.labels.IdentityLabels() {
+			if lbl.Source == labels.LabelSourceSG {
+				// Security group membership is derived from the Pod annotation,
+				// not from an endpoint PATCH request.
+				identityLabels[key] = lbl
+			}
+		}
+	}
+	rev := e.replaceIdentityLabels(labels.LabelSourceAny, identityLabels)
 	if rev != 0 {
 		// Run as a goroutine since the runIdentityResolver needs to get the lock
 		go e.runIdentityResolver(e.aliveCtx, false, 0)

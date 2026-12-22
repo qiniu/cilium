@@ -36,12 +36,14 @@ another VPC's traffic.
 | `60-service.sh`       | services are resolved by kube-ovn, not rewritten by Cilium                     |
 | `75-underlay.sh`      | qbox/las#5717: per-interface scope, policy, agent restart and deletion. This fixture uses a plain vlan attachment and checks the primary's VNI when present. Self-contained fixture; skipped without multus |
 | `70-lifecycle.sh`     | CEP annotation, annotation loss, agent restart, pod deletion                   |
+| `76-interface-sg.sh`  | Multus PTP per-interface SG list, SG identity labels, CNPs and updates        |
 | `80-logs.sh`          | log and counter review: no errors, only expected warnings, explained drops     |
 | `90-cleanup.sh`       | removes everything                                                            |
 | `run-all.sh`          | runs the whole suite and prints one verdict                                   |
 
 ```bash
 ./run-all.sh        # full run
+./76-interface-sg.sh # standalone: requires Multus + PTP CNI plugins
 ./90-cleanup.sh     # tear down
 ```
 
@@ -69,6 +71,29 @@ another VPC's traffic.
 - flows group by VNI to the correct namespace;
 - vpc-a shows drops while vpc-c shows none, i.e. the verdicts are not mixed
   between VPCs that share addressing.
+
+**76-interface-sg.sh** (41 checks, standalone)
+
+This test exercises the per-interface security group contract with Multus PTP
+attachments and three endpoints per Pod (``eth0``, ``net1``, ``net2``). It
+requires the Multus CRD and the ``ptp``/``host-local`` CNI plugins on the test
+node; it is kept outside ``run-all.sh`` because the main overlap fixture does
+not require Multus PTP.
+
+- the Pods start with no ``security-groups.las.qiniu.com/<ifname>``
+  annotations and therefore no SG labels;
+- baseline traffic works on same-interface and forced cross-interface paths;
+- adding a SG list annotation creates one
+  ``sg:io-cilium-sg-<sg-key>=true`` identity label per SG/NP on the matching
+  interface only;
+- CNPs selecting SG labels enforce the per-NIC policy matrix, including the
+  union of two SGs on one interface and denial of cross-interface paths;
+- removing an SG from a Pod annotation removes its identity label and policy;
+- a malformed annotation keeps the last known SG labels (fail closed);
+- SG labels and policy survive a Cilium agent restart.
+
+Set ``CLIENT_IMAGE``/``SERVER_IMAGE`` to override the default busybox image
+used by the standalone script.
 
 ## Traceability: which check covers which fix
 

@@ -642,6 +642,35 @@ func (ep *Endpoint) fromSerializedEndpoint(r *serializableEndpoint) {
 	ep.containerIfName = r.ContainerIfName
 	ep.disableLegacyIdentifiers = r.DisableLegacyIdentifiers
 	ep.labels = r.Labels
+	// Native-vpc interface identity label: restore it before the restored
+	// endpoint allocates its identity, so the first identity after an agent
+	// restart already carries the NIC dimension. Disabling native-vpc removes
+	// a label restored from a previous run, just like it drops VNIID below.
+	if option.Config.EnableNativeVPC && ep.containerIfName != "" {
+		if ep.labels.OrchestrationIdentity == nil {
+			ep.labels.OrchestrationIdentity = labels.Labels{}
+		}
+		ep.labels.OrchestrationIdentity[labels.InterfaceKey] = interfaceIdentityLabels(ep.containerIfName)[labels.InterfaceKey]
+		delete(ep.labels.Disabled, labels.InterfaceKey)
+	} else {
+		delete(ep.labels.OrchestrationIdentity, labels.InterfaceKey)
+		delete(ep.labels.Disabled, labels.InterfaceKey)
+	}
+	// Security group labels are another native-vpc identity dimension. They
+	// are restored while the mode is enabled and refreshed from the Pod
+	// annotation after restore; disabling the mode drops them deterministically.
+	if !option.Config.EnableNativeVPC {
+		for key, lbl := range ep.labels.OrchestrationIdentity {
+			if lbl.Source == labels.LabelSourceSG {
+				delete(ep.labels.OrchestrationIdentity, key)
+			}
+		}
+		for key, lbl := range ep.labels.Disabled {
+			if lbl.Source == labels.LabelSourceSG {
+				delete(ep.labels.Disabled, key)
+			}
+		}
+	}
 	ep.mac = r.LXCMAC
 	ep.IPv6 = r.IPv6
 	ep.IPv6IPAMPool = r.IPv6IPAMPool

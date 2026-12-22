@@ -161,6 +161,12 @@ func (m *endpointAPIManager) CreateEndpoint(ctx context.Context, epTemplate *mod
 
 	infoLabels := labels.NewLabelsFromModel([]string{})
 
+	if option.Config.EnableNativeVPC {
+		if err := endpoint.ValidateNativeVPCIdentityLabels(apiLabels); err != nil {
+			return invalidDataError(ep, err)
+		}
+	}
+
 	if len(apiLabels) > 0 {
 		if lbls := apiLabels.FindReserved(); lbls != nil {
 			return invalidDataError(ep, fmt.Errorf("not allowed to add reserved labels: %s", lbls))
@@ -190,6 +196,17 @@ func (m *endpointAPIManager) CreateEndpoint(ctx context.Context, epTemplate *mod
 	}
 
 	identityLbls := maps.Clone(apiLabels)
+	if option.Config.EnableNativeVPC {
+		if ifName := ep.GetContainerInterfaceName(); ifName != "" {
+			// The CNI-provided interface name is the native-vpc per-NIC
+			// identity dimension. Keep it for callers that install the
+			// supplied labels without running the Kubernetes metadata
+			// resolver (the resolver also injects it for Pod endpoints).
+			identityLbls.MergeLabels(labels.Labels{
+				labels.InterfaceKey: labels.NewLabel(labels.InterfaceKey, ifName, labels.LabelSourceInterface),
+			})
+		}
+	}
 
 	// Fetch Pod early to:
 	// 1. Read VNI annotation for native-vpc mode (before IP conflict detection)
@@ -253,6 +270,19 @@ func (m *endpointAPIManager) CreateEndpoint(ctx context.Context, epTemplate *mod
 				} else {
 					ep.VNIID = 0
 				}
+
+			}
+			if option.Config.EnableNativeVPC {
+				sgLabels, _, err := nativevpc.SecurityGroupIdentityLabelsFromPod(pod, ep.GetContainerInterfaceName())
+				if err != nil {
+					return invalidDataError(ep, fmt.Errorf("native-vpc endpoint %s/%s: %w",
+						ep.K8sNamespace, ep.K8sPodName, err))
+				}
+				identityLbls.MergeLabels(sgLabels)
+				// Populate the endpoint before it is exposed so its first
+				// identity already carries the SG dimension. Metadata
+				// resolution later refreshes it from the current Pod.
+				ep.SyncSecurityGroupLabelsFromPod(pod)
 			}
 
 			if _, ok := pod.Annotations[bandwidth.IngressBandwidth]; ok && !m.bandwidthManager.Enabled() {
@@ -565,6 +595,14 @@ func (m *endpointAPIManager) EndpointUpdate(id string, cfg *models.EndpointConfi
 func (m *endpointAPIManager) ModifyEndpointIdentityLabelsFromAPI(id string, add, del labels.Labels) (int, error) {
 	addLabels, _ := labelsfilter.Filter(add)
 	delLabels, _ := labelsfilter.Filter(del)
+	if option.Config.EnableNativeVPC {
+		if err := endpoint.ValidateNativeVPCIdentityLabels(addLabels); err != nil {
+			return PatchEndpointIDLabelsUpdateFailedCode, err
+		}
+		if err := endpoint.ValidateNativeVPCIdentityLabels(delLabels); err != nil {
+			return PatchEndpointIDLabelsUpdateFailedCode, err
+		}
+	}
 	if lbls := addLabels.FindReserved(); lbls != nil {
 		return PatchEndpointIDLabelsUpdateFailedCode, fmt.Errorf("Not allowed to add reserved labels: %s", lbls)
 	} else if lbls := delLabels.FindReserved(); lbls != nil {

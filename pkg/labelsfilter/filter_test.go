@@ -80,25 +80,34 @@ func TestNativeVPCMandatoryIdentityLabelsInWhitelistMode(t *testing.T) {
 	option.Config.EnableNativeVPC = true
 
 	// Inclusive entries enable whitelist mode. Explicit ignore rules for the
-	// two mandatory sources must not override their security invariants.
+	// mandatory sources must not override their security invariants.
 	err := ParseLabelPrefixCfg(hivetest.Logger(t), []string{
 		"k8s:app",
 		labels.LabelSourceVNI + ":!.*",
+		labels.LabelSourceInterface + ":!.*",
+		labels.LabelSourceSG + ":!.*",
 		labels.LabelSourceReserved + ":!.*",
 	}, nil, "")
 	require.NoError(t, err)
 
+	sgKey := labels.SGKeyPrefix + "sg-a"
 	input := labels.Labels{
-		"app":             labels.NewLabel("app", "web", labels.LabelSourceK8s),
-		labels.VNIKey:     labels.NewLabel(labels.VNIKey, "36", labels.LabelSourceVNI),
-		labels.IDNameInit: labels.NewLabel(labels.IDNameInit, "", labels.LabelSourceReserved),
-		"other":           labels.NewLabel("other", "ignored", labels.LabelSourceK8s),
+		"app":               labels.NewLabel("app", "web", labels.LabelSourceK8s),
+		labels.VNIKey:       labels.NewLabel(labels.VNIKey, "36", labels.LabelSourceVNI),
+		labels.InterfaceKey: labels.NewLabel(labels.InterfaceKey, "net1", labels.LabelSourceInterface),
+		sgKey:               labels.NewLabel(sgKey, "true", labels.LabelSourceSG),
+		labels.IDNameInit:   labels.NewLabel(labels.IDNameInit, "", labels.LabelSourceReserved),
+		"other":             labels.NewLabel("other", "ignored", labels.LabelSourceK8s),
 	}
 	identityLabels, infoLabels := Filter(input)
 
 	require.Contains(t, identityLabels, "app")
 	require.Contains(t, identityLabels, labels.VNIKey,
 		"the VNI label must remain an identity label in whitelist mode")
+	require.Contains(t, identityLabels, labels.InterfaceKey,
+		"the interface label must remain an identity label in whitelist mode")
+	require.Contains(t, identityLabels, sgKey,
+		"the security group label must remain an identity label in whitelist mode")
 	require.Contains(t, identityLabels, labels.IDNameInit,
 		"reserved labels must remain identity labels in whitelist mode")
 	require.Contains(t, infoLabels, "other")
