@@ -354,6 +354,7 @@ func (k *K8sPodWatcher) updateK8sPodV1(oldK8sPod, newK8sPod *slim_corev1.Pod) er
 	annoChangedNoTrack := !k8s.AnnotationsEqual([]string{annotation.NoTrack, annotation.NoTrackAlias}, oldAnno, newAnno)
 	annoChangedDisableSIP := !k8s.AnnotationsEqual([]string{annotation.DisableSourceIPVerification}, oldAnno, newAnno)
 	annoChangedSecurityGroups := option.Config.EnableNativeVPC && nativevpc.SecurityGroupAnnotationsChanged(oldAnno, newAnno)
+	labelsChangedSecurityGroups := securityGroupLabelsChanged(oldK8sPod, newK8sPod)
 	annotationsChanged := annoChangedBandwidth || annoChangedPriority || annoChangedNoTrack || annoChangedDisableSIP || annoChangedSecurityGroups
 
 	// Check label updates too.
@@ -369,7 +370,7 @@ func (k *K8sPodWatcher) updateK8sPodV1(oldK8sPod, newK8sPod *slim_corev1.Pod) er
 	uidChanged := oldK8sPod.UID != newK8sPod.UID
 
 	// Nothing changed.
-	if !annotationsChanged && !labelsChanged {
+	if !annotationsChanged && !labelsChanged && !labelsChangedSecurityGroups {
 		scopedLog.Debug(
 			"Pod does not have any annotations nor labels changed",
 			logfields.OldLabels, oldK8sPod.GetObjectMeta().GetLabels(),
@@ -415,8 +416,8 @@ func (k *K8sPodWatcher) updateK8sPodV1(oldK8sPod, newK8sPod *slim_corev1.Pod) er
 			}
 		}
 
-		if annotationsChanged {
-			if annoChangedSecurityGroups {
+		if annotationsChanged || labelsChangedSecurityGroups {
+			if annoChangedSecurityGroups || labelsChangedSecurityGroups {
 				updated, sgErr := updateEndpointSecurityGroupLabels(oldK8sPod, newK8sPod, podEP)
 				if sgErr != nil {
 					scopedLog.Warn(
@@ -480,10 +481,14 @@ func (k *K8sPodWatcher) updateK8sPodV1(oldK8sPod, newK8sPod *slim_corev1.Pod) er
 	return err
 }
 
+func securityGroupLabelsChanged(oldPod, newPod *slim_corev1.Pod) bool {
+	return option.Config.EnableNativeVPC && nativevpc.SecurityGroupLabelsChanged(oldPod.Labels, newPod.Labels)
+}
+
 type securityGroupLabelUpdater interface {
 	GetContainerInterfaceName() string
-	UpdateSecurityGroupIdentityLabels(labels.Labels) bool
-	MarkNativeVPCSecurityGroupUpdate(*slim_corev1.Pod)
+	GetDisableLegacyIdentifiers() bool
+	UpdateSecurityGroupIdentityLabels(*slim_corev1.Pod, labels.Labels) bool
 }
 
 // updateEndpointSecurityGroupLabels reconciles the SG identity labels of one
@@ -497,21 +502,17 @@ func updateEndpointSecurityGroupLabels(oldPod, newPod *slim_corev1.Pod, ep secur
 		return false, nil
 	}
 
-	newLabels, _, err := nativevpc.SecurityGroupIdentityLabelsFromPod(newPod, ep.GetContainerInterfaceName())
+	ifName, primary := ep.GetContainerInterfaceName(), !ep.GetDisableLegacyIdentifiers()
+	newLabels, _, err := nativevpc.SecurityGroupIdentityLabelsFromPod(newPod, ifName, primary)
 	if err != nil {
 		return false, err
 	}
-	oldLabels, _, oldErr := nativevpc.SecurityGroupIdentityLabelsFromPod(oldPod, ep.GetContainerInterfaceName())
+	oldLabels, _, oldErr := nativevpc.SecurityGroupIdentityLabelsFromPod(oldPod, ifName, primary)
 	if oldErr == nil && oldLabels.Equals(newLabels) {
 		return false, nil
 	}
 
-	// Mark the snapshot before changing labels so an in-flight metadata resolver
-	// cannot apply an older Pod after this watcher update.
-	ep.MarkNativeVPCSecurityGroupUpdate(newPod)
-	// The endpoint helper replaces only the SG label source and starts identity
-	// resolution when the set changes.
-	ep.UpdateSecurityGroupIdentityLabels(newLabels)
+	ep.UpdateSecurityGroupIdentityLabels(newPod, newLabels)
 	return true, nil
 }
 

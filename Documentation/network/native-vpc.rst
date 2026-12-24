@@ -279,7 +279,7 @@ therefore injects Cilium-owned identity labels for both the interface and the
 security groups (CiliumNetworkPolicies) attached to that interface::
 
     interface:io-cilium-native-vpc-interface=<ifname>
-    sg:io-cilium-sg-<sg-key>=true
+    sg:las.qiniu.io/security-group-<sg-key>=true
 
 Interface identity
 ~~~~~~~~~~~~~~~~~~
@@ -312,21 +312,25 @@ is a JSON array of stable security-group keys, not a native YAML/JSON array::
         security-groups.las.qiniu.com/net2: '["sg-unicom"]'
 
 Each list element is the stable key of one security group and its corresponding
-CiliumNetworkPolicy. Cilium does not need to resolve an SG resource: it turns
+CiliumNetworkPolicy. Existing Pod/VM-level LAS security groups are represented
+on the primary interface (usually ``eth0``) during the transition. The attachment's
+primary or secondary role, not its CNI interface name, determines inheritance.
+Cilium does not need to resolve an SG resource: it turns
 each element into one identity label and the LAS translator uses the same key
 when rendering the CNP. Keys are trimmed, de-duplicated and sorted before
 label construction, so list order does not affect the identity. An empty list
-(``[]``) means no SG is attached to that interface; a missing annotation has
-the same result. An annotation that is present but is not a valid JSON array of
+(``[]``) explicitly attaches no SG. If the annotation is absent, only the primary
+interface inherits legacy Pod labels of the form ``las.qiniu.io/security-group-<sg-key>=true``;
+a secondary interface gets no SG. An annotation that is present but is not a valid JSON array of
 strings is an error.
 
-The key after ``io-cilium-sg-`` must be a stable label-safe identifier (for
-example a short SG ID, a normalized CNP name, or a stable hash), at most 46
-characters long. The length bound keeps the full label key and the ``any.``
-prefix added by a source-less CNP selector within Kubernetes' 63-character
-label-key limit. A display name that is longer or contains invalid characters
-must be mapped to a shorter stable key by LAS; both the annotation and the
-rendered CNP must use the same key.
+The key after ``las.qiniu.io/security-group-`` must be a stable label-safe identifier (for
+example a short SG ID, a normalized CNP name, or a stable hash), at most 48
+characters long. This keeps the label name portion within Kubernetes' 63-character
+limit; the ``las.qiniu.io`` prefix is the qualified label-key namespace used by LAS.
+A display name that is longer or contains invalid characters must be mapped to a
+shorter stable key by LAS; both the annotation and the rendered CNP must use the
+same key.
 
 The annotation must be written by LAS or another trusted controller before the
 Pod's CNI ADD. It must be protected from workload owners (for example with a
@@ -338,15 +342,16 @@ Each endpoint gets the interface label plus one SG label per entry in its
 interface's list::
 
     interface:io-cilium-native-vpc-interface=net1
-    sg:io-cilium-sg-sg-telecom=true
-    sg:io-cilium-sg-sg-web=true
+    sg:las.qiniu.io/security-group-sg-telecom=true
+    sg:las.qiniu.io/security-group-sg-web=true
 
 One label per SG is required. A single list-valued label such as
-``io-cilium-sg="sg-telecom,sg-web"`` cannot be matched by ordinary CNP label
+``las.qiniu.io/security-group="sg-telecom,sg-web"`` cannot be matched by ordinary CNP label
 selectors, which compare the whole value and do not perform set membership.
 The SG labels are identity labels even when a label whitelist is configured,
-and Pod labels with the ``io-cilium-sg-`` prefix are stripped from Pod label
-imports so they cannot spoof SG membership.
+and the legacy LAS prefix is excluded from ordinary Pod label imports so that
+membership is not copied to every interface. The primary-interface fallback
+trusts these labels because only LAS is allowed to set, change, or remove them.
 
 Rendering security groups as CNPs
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -363,11 +368,11 @@ key ``sg-web`` renders::
     spec:
       endpointSelector:
         matchLabels:
-          io-cilium-sg-sg-web: "true"
+          las.qiniu.io/security-group-sg-web: "true"
       ingress:
       - fromEndpoints:
         - matchLabels:
-            io-cilium-sg-sg-client: "true"
+            las.qiniu.io/security-group-sg-client: "true"
         toPorts:
         - ports:
           - port: "8080"
@@ -375,7 +380,7 @@ key ``sg-web`` renders::
 
 The selector key without a source defaults to ``any:`` and matches the label
 source ``sg``. The source can be made explicit by using
-``sg:io-cilium-sg-<sg-key>``. A CNP that targets a specific NIC can additionally
+``sg:las.qiniu.io/security-group-<sg-key>``. A CNP that targets a specific NIC can additionally
 include ``io-cilium-native-vpc-interface: <ifname>``; a VPC-scoped SG can
 additionally include ``io-cilium-native-vpc-vni: "<vni>"``. Peer SG references
 in ``fromEndpoints``/``toEndpoints`` use the peer's SG label in the same way.

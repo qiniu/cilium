@@ -68,7 +68,7 @@ cleanup() {
 trap cleanup EXIT
 
 cep_labels() {
-  kubectl -n "$NS" get cep "$1" -o jsonpath='{.status.identity.labels}' 2>/dev/null || echo '[]'
+  kubectl -n "$NS" get cep "$1" -o jsonpath='{.status.identity.labels}' 2>/dev/null
 }
 
 wait_cep_labels() {
@@ -85,8 +85,14 @@ wait_cep_labels_absent() {
   local cep=$1 labels
   shift
   for _ in $(seq 1 60); do
-    labels=$(cep_labels "$cep")
-    if ! python3 -c 'import json,sys; got=set(json.loads(sys.argv[1])); sys.exit(0 if any(x in got for x in sys.argv[2:]) else 1)' "$labels" "$@"; then
+    if labels=$(cep_labels "$cep") && [[ -n "$labels" ]] &&
+      python3 -c '
+import json, sys
+labels = json.loads(sys.argv[1])
+def key(label): return label.split(":", 1)[-1].split("=", 1)[0]
+expected = {key(label) for label in sys.argv[2:]}
+sys.exit(not (isinstance(labels, list) and expected.isdisjoint(map(key, labels))))
+' "$labels" "$@"; then
       return 0
     fi
     sleep 1
@@ -97,7 +103,7 @@ wait_cep_labels_absent() {
 labels_contain() {
   local cep=$1 labels
   shift
-  labels=$(cep_labels "$cep")
+  labels=$(cep_labels "$cep") && [[ -n "$labels" ]] || return 1
   python3 -c 'import json,sys; got=set(json.loads(sys.argv[1])); sys.exit(0 if all(x in got for x in sys.argv[2:]) else 1)' "$labels" "$@"
 }
 
@@ -120,6 +126,7 @@ run_case() {
       kubectl -n "$NS" exec "$SERVER" -- "${SERVER_IP_CMD[@]}" route replace "$CLIENT_NET2/32" via "$GATEWAY_NET1" dev net1 src "$SERVER_NET1" >/dev/null
       target=$SERVER_NET1
       ;;
+    eth0-eth0) target=$SERVER_POD_IP ;;
     net1-net1) target=$SERVER_NET1 ;;
     net2-net2) target=$SERVER_NET2 ;;
     *) fail "unexpected interface pair ${src_if}-${dst_if}"; return 1 ;;
@@ -187,8 +194,8 @@ pod_annotations() {
   fi
   # The JSON network-selection form lets Multus pass distinct CNI_IFNAMEs
   # to the two delegates. `interface` is the NetworkSelectionElement field.
-  printf "    k8s.v1.cni.cncf.io/networks: '[{\"name\":\"%s/%s\",\"interface\":\"net1\"},{\"name\":\"%s/%s\",\"interface\":\"net2\"}]'\\n" \
-    "$NS" "$net1_provider" "$NS" "$net2_provider"
+  printf "    k8s.v1.cni.cncf.io/networks: '[{\"name\":\"%s\",\"interface\":\"net1\"},{\"name\":\"%s\",\"interface\":\"net2\"}]'\\n" \
+    "$net1_provider" "$net2_provider"
 }
 
 client_annotations=$(pod_annotations client "$CLIENT_NET1" "$CLIENT_NET2")
@@ -200,7 +207,9 @@ kind: Pod
 metadata:
   name: ${SERVER}
   namespace: ${NS}
-  labels: {app: ${SERVER}}
+  labels:
+    app: ${SERVER}
+    las.qiniu.io/security-group-sg-legacy: "true"
   annotations:
 ${server_annotations}
 spec:
@@ -229,7 +238,9 @@ kind: Pod
 metadata:
   name: ${CLIENT}
   namespace: ${NS}
-  labels: {app: ${CLIENT}}
+  labels:
+    app: ${CLIENT}
+    las.qiniu.io/security-group-sg-legacy: "true"
   annotations:
 ${client_annotations}
 spec:
@@ -258,13 +269,17 @@ for cep in "${CEPS[@]}"; do
   [[ $ok == 1 ]] && pass "CiliumEndpoint $cep exists" || fail "CiliumEndpoint $cep missing"
 done
 
-for cep in "${CEPS[@]}"; do
+for cep in "$CLIENT.7.net1" "$CLIENT.7.net2" "$SERVER.7.net1" "$SERVER.7.net2"; do
   labels=$(cep_labels "$cep")
   if python3 -c 'import json,sys; sys.exit(0 if not any(x.startswith("sg:") for x in json.loads(sys.argv[1])) else 1)' "$labels"; then
     pass "$cep starts without SG labels"
   else
     fail "$cep unexpectedly has SG labels"
   fi
+done
+for cep in "$CLIENT" "$SERVER"; do
+  wait_cep_labels "$cep" 'sg:las.qiniu.io/security-group-sg-legacy=true' \
+    && pass "$cep eth0 inherited the legacy LAS SG" || fail "$cep eth0 missed the legacy LAS SG"
 done
 
 if kubectl -n "$NS" exec "$SERVER" -- sh -c 'command -v ip' >/dev/null 2>&1; then
@@ -289,10 +304,10 @@ kind: CiliumNetworkPolicy
 metadata: {name: sg-server-net1, namespace: multus-sg-e2e}
 spec:
   endpointSelector:
-    matchLabels: {io-cilium-sg-sg-server-net1: "true"}
+    matchLabels: {las.qiniu.io/security-group-sg-server-net1: "true"}
   ingress:
     - fromEndpoints:
-        - matchLabels: {io-cilium-sg-sg-client-net1: "true"}
+        - matchLabels: {las.qiniu.io/security-group-sg-client-net1: "true"}
       toPorts:
         - ports: [{port: "8080", protocol: TCP}]
 ---
@@ -301,10 +316,10 @@ kind: CiliumNetworkPolicy
 metadata: {name: sg-server-extra, namespace: multus-sg-e2e}
 spec:
   endpointSelector:
-    matchLabels: {io-cilium-sg-sg-server-extra: "true"}
+    matchLabels: {las.qiniu.io/security-group-sg-server-extra: "true"}
   ingress:
     - fromEndpoints:
-        - matchLabels: {io-cilium-sg-sg-client-extra: "true"}
+        - matchLabels: {las.qiniu.io/security-group-sg-client-extra: "true"}
       toPorts:
         - ports: [{port: "9090", protocol: TCP}]
 ---
@@ -313,13 +328,42 @@ kind: CiliumNetworkPolicy
 metadata: {name: sg-server-net2, namespace: multus-sg-e2e}
 spec:
   endpointSelector:
-    matchLabels: {io-cilium-sg-sg-server-net2: "true"}
+    matchLabels: {las.qiniu.io/security-group-sg-server-net2: "true"}
   ingress:
     - fromEndpoints:
-        - matchLabels: {io-cilium-sg-sg-client-net2: "true"}
+        - matchLabels: {las.qiniu.io/security-group-sg-client-net2: "true"}
+      toPorts:
+        - ports: [{port: "8080", protocol: TCP}]
+---
+# This uses the existing LAS Pod-level selector and proves it still matches
+# the legacy SG identity on the primary eth0 endpoint.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata: {name: sg-legacy-eth0, namespace: multus-sg-e2e}
+spec:
+  endpointSelector:
+    matchLabels: {las.qiniu.io/security-group-sg-legacy: "true"}
+  ingress:
+    - fromEndpoints:
+        - matchLabels: {las.qiniu.io/security-group-sg-legacy: "true"}
       toPorts:
         - ports: [{port: "8080", protocol: TCP}]
 EOF
+
+SERVER_POD_IP=$(kubectl -n "$NS" get pod "$SERVER" -o jsonpath='{.status.podIP}')
+sleep 2
+run_case "legacy LAS CNP allows eth0:8080" eth0 eth0 8080 allow
+run_case "legacy LAS CNP denies eth0:9090" eth0 eth0 9090 deny
+
+log "checking legacy Pod-label updates on eth0"
+kubectl -n "$NS" label pod "$CLIENT" 'las.qiniu.io/security-group-sg-runtime=true' >/dev/null
+wait_cep_labels "$CLIENT" 'sg:las.qiniu.io/security-group-sg-runtime=true' \
+  && pass "legacy SG label added to eth0" || fail "legacy SG label did not reach eth0"
+labels_contain "$CLIENT.7.net1" 'sg:las.qiniu.io/security-group-sg-legacy=true' \
+  && fail "legacy SG leaked to net1" || pass "legacy SG stayed off net1"
+kubectl -n "$NS" label pod "$CLIENT" 'las.qiniu.io/security-group-sg-runtime-' >/dev/null
+wait_cep_labels_absent "$CLIENT" 'sg:las.qiniu.io/security-group-sg-runtime=true' \
+  && pass "legacy SG removal reached eth0" || fail "legacy SG removal did not reach eth0"
 
 log "attaching SG lists to Pod interfaces"
 kubectl -n "$NS" annotate pod "$CLIENT" --overwrite \
@@ -329,18 +373,15 @@ kubectl -n "$NS" annotate pod "$SERVER" --overwrite \
   'security-groups.las.qiniu.com/net1=["sg-server-net1","sg-server-extra"]' \
   'security-groups.las.qiniu.com/net2=["sg-server-net2"]' >/dev/null
 
-wait_cep_labels "$CLIENT.7.net1" 'sg:io-cilium-sg-sg-client-net1=true' 'sg:io-cilium-sg-sg-client-extra=true' \
+wait_cep_labels "$CLIENT.7.net1" 'sg:las.qiniu.io/security-group-sg-client-net1=true' 'sg:las.qiniu.io/security-group-sg-client-extra=true' \
   && pass "client net1 has both SG labels" || fail "client net1 SG labels did not converge"
-wait_cep_labels "$SERVER.7.net1" 'sg:io-cilium-sg-sg-server-net1=true' 'sg:io-cilium-sg-sg-server-extra=true' \
+wait_cep_labels "$SERVER.7.net1" 'sg:las.qiniu.io/security-group-sg-server-net1=true' 'sg:las.qiniu.io/security-group-sg-server-extra=true' \
   && pass "server net1 has both SG labels" || fail "server net1 SG labels did not converge"
-wait_cep_labels "$CLIENT.7.net2" 'sg:io-cilium-sg-sg-client-net2=true' && pass "client net2 has its SG label" || fail "client net2 SG label did not converge"
-wait_cep_labels "$SERVER.7.net2" 'sg:io-cilium-sg-sg-server-net2=true' && pass "server net2 has its SG label" || fail "server net2 SG label did not converge"
+wait_cep_labels "$CLIENT.7.net2" 'sg:las.qiniu.io/security-group-sg-client-net2=true' && pass "client net2 has its SG label" || fail "client net2 SG label did not converge"
+wait_cep_labels "$SERVER.7.net2" 'sg:las.qiniu.io/security-group-sg-server-net2=true' && pass "server net2 has its SG label" || fail "server net2 SG label did not converge"
 
-for cep in "$CLIENT" "$SERVER"; do
-  labels=$(cep_labels "$cep")
-  python3 -c 'import json,sys; sys.exit(0 if not any(x.startswith("sg:") for x in json.loads(sys.argv[1])) else 1)' "$labels" \
-    && pass "$cep eth0 has no SG labels" || fail "$cep eth0 unexpectedly has SG labels"
-done
+# The primary endpoints intentionally carry the legacy Pod-level SG on eth0;
+# only secondary endpoints must start without SG labels.
 
 log "per-interface SG policy matrix"
 run_case "policy client net1 -> server net1:8080" net1 net1 8080 allow
@@ -350,30 +391,48 @@ run_case "policy client net1 -> server net2:8080" net1 net2 8080 deny
 run_case "policy client net2 -> server net1:8080" net2 net1 8080 deny
 run_case "policy client net1 -> server net2:9090" net1 net2 9090 deny
 
+log "checking explicit eth0 annotation overrides legacy labels"
+kubectl -n "$NS" annotate pod "$CLIENT" --overwrite 'security-groups.las.qiniu.com/eth0=[]' >/dev/null
+wait_cep_labels_absent "$CLIENT" 'sg:las.qiniu.io/security-group-sg-legacy=true' \
+  && pass "empty eth0 annotation suppresses legacy SG" || fail "empty eth0 annotation did not suppress legacy SG"
+kubectl -n "$NS" annotate pod "$CLIENT" 'security-groups.las.qiniu.com/eth0-' >/dev/null
+wait_cep_labels "$CLIENT" 'sg:las.qiniu.io/security-group-sg-legacy=true' \
+  && pass "removing eth0 annotation restores legacy SG" || fail "removing eth0 annotation did not restore legacy SG"
+
 log "removing the extra SG from net1"
 kubectl -n "$NS" annotate pod "$CLIENT" --overwrite 'security-groups.las.qiniu.com/net1=["sg-client-net1"]' >/dev/null
 kubectl -n "$NS" annotate pod "$SERVER" --overwrite 'security-groups.las.qiniu.com/net1=["sg-server-net1"]' >/dev/null
-wait_cep_labels_absent "$CLIENT.7.net1" 'sg:io-cilium-sg-sg-client-extra=true' && pass "client extra SG label removed" || fail "client extra SG label not removed"
-wait_cep_labels_absent "$SERVER.7.net1" 'sg:io-cilium-sg-sg-server-extra=true' && pass "server extra SG label removed" || fail "server extra SG label not removed"
+wait_cep_labels_absent "$CLIENT.7.net1" 'sg:las.qiniu.io/security-group-sg-client-extra=true' && pass "client extra SG label removed" || fail "client extra SG label not removed"
+wait_cep_labels_absent "$SERVER.7.net1" 'sg:las.qiniu.io/security-group-sg-server-extra=true' && pass "server extra SG label removed" || fail "server extra SG label not removed"
 run_case "after removal client net1 -> server net1:8080" net1 net1 8080 allow
 run_case "after removal client net1 -> server net1:9090" net1 net1 9090 deny
 
 log "malformed SG annotation keeps the previous labels"
 kubectl -n "$NS" annotate pod "$SERVER" --overwrite 'security-groups.las.qiniu.com/net1=["bad/key"]' >/dev/null
 sleep 2
-labels_contain "$SERVER.7.net1" 'sg:io-cilium-sg-sg-server-net1=true' && pass "server net1 kept its previous SG label" || fail "server net1 lost its SG label"
+labels_contain "$SERVER.7.net1" 'sg:las.qiniu.io/security-group-sg-server-net1=true' && pass "server net1 kept its previous SG label" || fail "server net1 lost its SG label"
 run_case "invalid annotation client net1 -> server net1:8080" net1 net1 8080 allow
 kubectl -n "$NS" annotate pod "$SERVER" --overwrite 'security-groups.las.qiniu.com/net1=["sg-server-net1"]' >/dev/null
-wait_cep_labels "$SERVER.7.net1" 'sg:io-cilium-sg-sg-server-net1=true' && pass "server net1 restored" || fail "server net1 restore failed"
+wait_cep_labels "$SERVER.7.net1" 'sg:las.qiniu.io/security-group-sg-server-net1=true' && pass "server net1 restored" || fail "server net1 restore failed"
 
 log "restarting the Cilium agent"
 old_agent=$(cilium_pod_on_node "$NODE")
 kubectl -n "$CILIUM_NS" delete "$old_agent" --wait=true --timeout=60s >/dev/null
 kubectl -n "$CILIUM_NS" wait --for=condition=Ready pod -l k8s-app=cilium --field-selector "spec.nodeName=$NODE" --timeout=180s >/dev/null
-wait_cep_labels "$CLIENT.7.net1" 'sg:io-cilium-sg-sg-client-net1=true' && pass "client SG label survived agent restart" || fail "client SG label lost on restart"
-wait_cep_labels "$SERVER.7.net1" 'sg:io-cilium-sg-sg-server-net1=true' && pass "server SG label survived agent restart" || fail "server SG label lost on restart"
+wait_cep_labels "$CLIENT.7.net1" 'sg:las.qiniu.io/security-group-sg-client-net1=true' && pass "client SG label survived agent restart" || fail "client SG label lost on restart"
+wait_cep_labels "$SERVER.7.net1" 'sg:las.qiniu.io/security-group-sg-server-net1=true' && pass "server SG label survived agent restart" || fail "server SG label lost on restart"
 run_case "post-restart client net1 -> server net1:8080" net1 net1 8080 allow
 run_case "post-restart client net1 -> server net1:9090" net1 net1 9090 deny
+run_case "post-restart legacy SG allows eth0:8080" eth0 eth0 8080 allow
+
+log "unbinding and rebinding the legacy peer after restart"
+kubectl -n "$NS" label pod "$CLIENT" 'las.qiniu.io/security-group-sg-legacy-' >/dev/null
+wait_cep_labels_absent "$CLIENT" 'sg:las.qiniu.io/security-group-sg-legacy=true' || fail "legacy SG was not removed"
+run_case "unbound legacy peer cannot reach eth0:8080" eth0 eth0 8080 deny
+run_case "legacy unbind leaves net1 policy intact" net1 net1 8080 allow
+kubectl -n "$NS" label pod "$CLIENT" 'las.qiniu.io/security-group-sg-legacy=true' >/dev/null
+wait_cep_labels "$CLIENT" 'sg:las.qiniu.io/security-group-sg-legacy=true' || fail "legacy SG was not rebound"
+run_case "rebound legacy peer can reach eth0:8080" eth0 eth0 8080 allow
 
 reset_routes
 summary

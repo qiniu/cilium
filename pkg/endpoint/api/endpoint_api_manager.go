@@ -273,7 +273,7 @@ func (m *endpointAPIManager) CreateEndpoint(ctx context.Context, epTemplate *mod
 
 			}
 			if option.Config.EnableNativeVPC {
-				sgLabels, _, err := nativevpc.SecurityGroupIdentityLabelsFromPod(pod, ep.GetContainerInterfaceName())
+				sgLabels, _, err := nativevpc.SecurityGroupIdentityLabelsFromPod(pod, ep.GetContainerInterfaceName(), !ep.GetDisableLegacyIdentifiers())
 				if err != nil {
 					return invalidDataError(ep, fmt.Errorf("native-vpc endpoint %s/%s: %w",
 						ep.K8sNamespace, ep.K8sPodName, err))

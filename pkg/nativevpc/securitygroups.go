@@ -24,9 +24,6 @@ const (
 
 	securityGroupAnnotationSeparator = "/"
 	securityGroupLabelValue          = "true"
-	// A source-less CNP selector prepends "any." to the label key. Keep the
-	// complete selector key within Kubernetes' 63-character label key limit.
-	maxSecurityGroupLabelKeyLength = 63 - len(labels.LabelSourceAny+".")
 )
 
 // SecurityGroupAnnotationKey returns the per-interface security group
@@ -76,7 +73,7 @@ func SecurityGroupsFromPod(pod *slim_corev1.Pod, ifName string) (sgKeys []string
 
 // SecurityGroupIdentityLabels builds one Cilium identity label per security
 // group key. The label source is "sg", the key is
-// "io-cilium-sg-<sg-key>", and the value is "true". The returned map is always
+// "las.qiniu.io/security-group-<sg-key>", and the value is "true". The returned map is always
 // non-nil so callers can pass an empty list to replace/remove existing SG
 // labels.
 func SecurityGroupIdentityLabels(sgKeys []string) (labels.Labels, error) {
@@ -96,17 +93,48 @@ func SecurityGroupIdentityLabels(sgKeys []string) (labels.Labels, error) {
 	return identityLabels, nil
 }
 
-// SecurityGroupIdentityLabelsFromPod parses the security group list for ifName
-// and converts it into Cilium identity labels. An absent annotation yields an
-// empty non-nil label set and present=false; a malformed annotation yields an
-// error and must not be silently treated as an empty SG assignment.
-func SecurityGroupIdentityLabelsFromPod(pod *slim_corev1.Pod, ifName string) (identityLabels labels.Labels, present bool, err error) {
+// SecurityGroupIdentityLabelsFromPod parses the per-interface security group
+// annotation. Before LAS writes these annotations, the legacy Pod-level labels
+// apply to the primary endpoint only, regardless of its CNI interface name.
+func SecurityGroupIdentityLabelsFromPod(pod *slim_corev1.Pod, ifName string, primary bool) (identityLabels labels.Labels, present bool, err error) {
 	sgKeys, present, err := SecurityGroupsFromPod(pod, ifName)
 	if err != nil {
 		return nil, present, err
 	}
+	if !present && primary && ifName != "" {
+		for key, value := range pod.Labels {
+			if value == securityGroupLabelValue && strings.HasPrefix(key, labels.SGKeyPrefix) {
+				sgKeys = append(sgKeys, strings.TrimPrefix(key, labels.SGKeyPrefix))
+			}
+		}
+		present = len(sgKeys) > 0
+	}
 	identityLabels, err = SecurityGroupIdentityLabels(sgKeys)
 	return identityLabels, present, err
+}
+
+// SecurityGroupLabelsChanged reports whether any legacy LAS security-group
+// label was added, removed, or changed between the two Pod versions.
+func SecurityGroupLabelsChanged(oldLabels, newLabels map[string]string) bool {
+	for key, oldValue := range oldLabels {
+		if !strings.HasPrefix(key, labels.SGKeyPrefix) {
+			continue
+		}
+		newValue, ok := newLabels[key]
+		if !ok || newValue != oldValue {
+			return true
+		}
+	}
+	for key, newValue := range newLabels {
+		if !strings.HasPrefix(key, labels.SGKeyPrefix) {
+			continue
+		}
+		oldValue, ok := oldLabels[key]
+		if !ok || oldValue != newValue {
+			return true
+		}
+	}
+	return false
 }
 
 // SecurityGroupAnnotationsChanged reports whether any per-interface security
@@ -157,11 +185,7 @@ func normalizeSecurityGroupKeys(sgKeys []string) ([]string, error) {
 
 func securityGroupLabelKey(sgKey string) (string, error) {
 	key := labels.SGKeyPrefix + sgKey
-	if len(key) > maxSecurityGroupLabelKeyLength {
-		return "", fmt.Errorf("security group key %q is too long: label key %q must be at most %d characters",
-			sgKey, key, maxSecurityGroupLabelKeyLength)
-	}
-	if errs := validation.IsValidLabelValue(key); len(errs) > 0 {
+	if errs := validation.IsQualifiedName(key); len(errs) > 0 {
 		return "", fmt.Errorf("security group key %q cannot be encoded as label key %q: %s",
 			sgKey, key, strings.Join(errs, "; "))
 	}

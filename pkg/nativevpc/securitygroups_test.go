@@ -84,7 +84,7 @@ func TestSecurityGroupsFromPod(t *testing.T) {
 		"empty key":        `[""]`,
 		"slash in key":     `["ns/sg-a"]`,
 		"space in key":     `["sg a"]`,
-		"too long":         `["` + strings.Repeat("a", 47) + `"]`,
+		"too long":         `["` + strings.Repeat("a", 49) + `"]`,
 	} {
 		t.Run("invalid "+name, func(t *testing.T) {
 			sgs, present, err := SecurityGroupsFromPod(securityGroupPod(map[string]string{key: value}), "net1")
@@ -94,8 +94,8 @@ func TestSecurityGroupsFromPod(t *testing.T) {
 		})
 	}
 
-	t.Run("maximum label-safe key length", func(t *testing.T) {
-		sgKey := strings.Repeat("a", 46)
+	t.Run("maximum label name length", func(t *testing.T) {
+		sgKey := strings.Repeat("a", 48)
 		sgs, present, err := SecurityGroupsFromPod(
 			securityGroupPod(map[string]string{key: `["` + sgKey + `"]`}),
 			"net1",
@@ -120,8 +120,8 @@ func TestSecurityGroupIdentityLabels(t *testing.T) {
 	identityLabels, err := SecurityGroupIdentityLabels([]string{"sg-b", "sg-a", "sg-b"})
 	require.NoError(t, err)
 	require.Equal(t, labels.Labels{
-		"io-cilium-sg-sg-a": labels.NewLabel("io-cilium-sg-sg-a", "true", labels.LabelSourceSG),
-		"io-cilium-sg-sg-b": labels.NewLabel("io-cilium-sg-sg-b", "true", labels.LabelSourceSG),
+		"las.qiniu.io/security-group-sg-a": labels.NewLabel("las.qiniu.io/security-group-sg-a", "true", labels.LabelSourceSG),
+		"las.qiniu.io/security-group-sg-b": labels.NewLabel("las.qiniu.io/security-group-sg-b", "true", labels.LabelSourceSG),
 	}, identityLabels)
 
 	// Empty/absent lists must return a non-nil map so callers can pass it to
@@ -131,7 +131,7 @@ func TestSecurityGroupIdentityLabels(t *testing.T) {
 	require.NotNil(t, identityLabels)
 	require.Empty(t, identityLabels)
 
-	identityLabels, present, err := SecurityGroupIdentityLabelsFromPod(securityGroupPod(nil), "net1")
+	identityLabels, present, err := SecurityGroupIdentityLabelsFromPod(securityGroupPod(nil), "net1", false)
 	require.NoError(t, err)
 	require.False(t, present)
 	require.NotNil(t, identityLabels)
@@ -140,10 +140,45 @@ func TestSecurityGroupIdentityLabels(t *testing.T) {
 	pod := securityGroupPod(map[string]string{
 		"security-groups.las.qiniu.com/net1": `["sg-a"]`,
 	})
-	identityLabels, present, err = SecurityGroupIdentityLabelsFromPod(pod, "net1")
+	identityLabels, present, err = SecurityGroupIdentityLabelsFromPod(pod, "net1", false)
 	require.NoError(t, err)
 	require.True(t, present)
-	require.Equal(t, labels.NewLabel("io-cilium-sg-sg-a", "true", labels.LabelSourceSG), identityLabels["io-cilium-sg-sg-a"])
+	require.Equal(t, labels.NewLabel("las.qiniu.io/security-group-sg-a", "true", labels.LabelSourceSG), identityLabels["las.qiniu.io/security-group-sg-a"])
+
+	// Legacy LAS Pod labels are accepted only for the primary endpoint until
+	// LAS writes the per-interface annotation.
+	legacyPod := securityGroupPod(nil)
+	legacyPod.Labels = map[string]string{
+		"las.qiniu.io/security-group-sg-legacy": "true",
+		"las.qiniu.io/security-group-sg-false":  "false",
+	}
+	identityLabels, present, err = SecurityGroupIdentityLabelsFromPod(legacyPod, "ens3", true)
+	require.NoError(t, err)
+	require.True(t, present)
+	require.Contains(t, identityLabels, "las.qiniu.io/security-group-sg-legacy")
+	identityLabels, present, err = SecurityGroupIdentityLabelsFromPod(legacyPod, "eth0", false)
+	require.NoError(t, err)
+	require.False(t, present)
+	require.Empty(t, identityLabels)
+
+	// An explicit empty annotation suppresses legacy labels for eth0.
+	legacyPod.Annotations = map[string]string{"security-groups.las.qiniu.com/eth0": "[]"}
+	identityLabels, present, err = SecurityGroupIdentityLabelsFromPod(legacyPod, "eth0", true)
+	require.NoError(t, err)
+	require.True(t, present)
+	require.Empty(t, identityLabels)
+}
+
+func TestSecurityGroupLabelsChanged(t *testing.T) {
+	key := "las.qiniu.io/security-group-sg-a"
+	base := map[string]string{key: "true", "app": "web"}
+
+	require.False(t, SecurityGroupLabelsChanged(nil, nil))
+	require.False(t, SecurityGroupLabelsChanged(base, maps.Clone(base)))
+	require.False(t, SecurityGroupLabelsChanged(base, map[string]string{key: "true", "other": "x"}))
+	require.True(t, SecurityGroupLabelsChanged(base, map[string]string{key: "false"}))
+	require.True(t, SecurityGroupLabelsChanged(base, map[string]string{}))
+	require.True(t, SecurityGroupLabelsChanged(map[string]string{}, map[string]string{key: "true"}))
 }
 
 func TestSecurityGroupAnnotationsChanged(t *testing.T) {

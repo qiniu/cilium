@@ -4,6 +4,7 @@
 package endpoint
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/cilium/hive/hivetest"
@@ -33,15 +34,15 @@ func TestSyncSecurityGroupLabelsFromPod(t *testing.T) {
 
 	// A Cilium-owned SG key must win over a pre-existing label of another
 	// source or a disabled tombstone.
-	sgAKey := "io-cilium-sg-sg-a"
+	sgAKey := "las.qiniu.io/security-group-sg-a"
 	ep.labels.OrchestrationIdentity[sgAKey] = labels.NewLabel(sgAKey, "evil", labels.LabelSourceK8s)
 	ep.labels.Disabled[sgAKey] = labels.NewLabel(sgAKey, "evil", labels.LabelSourceK8s)
 
 	require.True(t, ep.SyncSecurityGroupLabelsFromPod(pod))
-	require.Equal(t, labels.NewLabel("io-cilium-sg-sg-a", "true", labels.LabelSourceSG),
-		ep.labels.OrchestrationIdentity["io-cilium-sg-sg-a"])
-	require.Equal(t, labels.NewLabel("io-cilium-sg-sg-b", "true", labels.LabelSourceSG),
-		ep.labels.OrchestrationIdentity["io-cilium-sg-sg-b"])
+	require.Equal(t, labels.NewLabel("las.qiniu.io/security-group-sg-a", "true", labels.LabelSourceSG),
+		ep.labels.OrchestrationIdentity["las.qiniu.io/security-group-sg-a"])
+	require.Equal(t, labels.NewLabel("las.qiniu.io/security-group-sg-b", "true", labels.LabelSourceSG),
+		ep.labels.OrchestrationIdentity["las.qiniu.io/security-group-sg-b"])
 	require.NotContains(t, ep.labels.Disabled, sgAKey)
 
 	// Reapplying the same list is idempotent.
@@ -50,22 +51,42 @@ func TestSyncSecurityGroupLabelsFromPod(t *testing.T) {
 	// Malformed annotations keep the last known labels (fail closed).
 	pod.Annotations[key] = `["bad/key"]`
 	require.False(t, ep.SyncSecurityGroupLabelsFromPod(pod))
-	require.Contains(t, ep.labels.OrchestrationIdentity, "io-cilium-sg-sg-a")
-	require.Contains(t, ep.labels.OrchestrationIdentity, "io-cilium-sg-sg-b")
+	require.Contains(t, ep.labels.OrchestrationIdentity, "las.qiniu.io/security-group-sg-a")
+	require.Contains(t, ep.labels.OrchestrationIdentity, "las.qiniu.io/security-group-sg-b")
 
 	// An empty list removes all SG labels without leaving Disabled tombstones.
 	pod.Annotations[key] = `[]`
 	require.True(t, ep.SyncSecurityGroupLabelsFromPod(pod))
-	require.NotContains(t, ep.labels.OrchestrationIdentity, "io-cilium-sg-sg-a")
-	require.NotContains(t, ep.labels.OrchestrationIdentity, "io-cilium-sg-sg-b")
-	require.NotContains(t, ep.labels.Disabled, "io-cilium-sg-sg-a")
+	require.NotContains(t, ep.labels.OrchestrationIdentity, "las.qiniu.io/security-group-sg-a")
+	require.NotContains(t, ep.labels.OrchestrationIdentity, "las.qiniu.io/security-group-sg-b")
+	require.NotContains(t, ep.labels.Disabled, "las.qiniu.io/security-group-sg-a")
 
 	// Reattach, then disable native-vpc: the SG labels are dropped.
 	pod.Annotations[key] = `["sg-a"]`
 	require.True(t, ep.SyncSecurityGroupLabelsFromPod(pod))
 	option.Config.EnableNativeVPC = false
 	require.True(t, ep.SyncSecurityGroupLabelsFromPod(pod))
-	require.NotContains(t, ep.labels.OrchestrationIdentity, "io-cilium-sg-sg-a")
+	require.NotContains(t, ep.labels.OrchestrationIdentity, "las.qiniu.io/security-group-sg-a")
+}
+
+func TestSyncLegacySecurityGroupLabelsToEth0(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+
+	pod := &slim_corev1.Pod{ObjectMeta: slim_metav1.ObjectMeta{Labels: map[string]string{
+		"las.qiniu.io/security-group-sg-a": "true",
+	}}}
+
+	eth0 := &Endpoint{containerIfName: "eth0", labels: labels.NewOpLabels()}
+	eth0.logger.Store(hivetest.Logger(t))
+	require.True(t, eth0.SyncSecurityGroupLabelsFromPod(pod))
+	require.Contains(t, eth0.labels.OrchestrationIdentity, "las.qiniu.io/security-group-sg-a")
+
+	net1 := &Endpoint{containerIfName: "net1", disableLegacyIdentifiers: true, labels: labels.NewOpLabels()}
+	net1.logger.Store(hivetest.Logger(t))
+	require.False(t, net1.SyncSecurityGroupLabelsFromPod(pod))
+	require.Empty(t, net1.labels.OrchestrationIdentity)
 }
 
 func TestStaleSecurityGroupSnapshotDoesNotOverwriteWatcherUpdate(t *testing.T) {
@@ -85,13 +106,47 @@ func TestStaleSecurityGroupSnapshotDoesNotOverwriteWatcherUpdate(t *testing.T) {
 
 	require.True(t, ep.SyncSecurityGroupLabelsFromPod(podA))
 	staleRevision := ep.getNativeVPCSGRevision()
-	ep.MarkNativeVPCSecurityGroupUpdate(podB)
 	require.True(t, ep.SyncSecurityGroupLabelsFromPod(podB))
 
 	// This models a resolver that read podA before the watcher processed podB.
 	require.False(t, ep.syncSecurityGroupLabelsFromPodAtRevision(podA, staleRevision))
-	require.Contains(t, ep.labels.OrchestrationIdentity, "io-cilium-sg-sg-b")
-	require.NotContains(t, ep.labels.OrchestrationIdentity, "io-cilium-sg-sg-a")
+	require.Contains(t, ep.labels.OrchestrationIdentity, "las.qiniu.io/security-group-sg-b")
+	require.NotContains(t, ep.labels.OrchestrationIdentity, "las.qiniu.io/security-group-sg-a")
+}
+
+func TestMetadataResolverReconcilesSecurityGroups(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+	s := setupEndpointSuite(t)
+	for _, restored := range []bool{false, true} {
+		ep := newMetadataResolverEndpoint(t, s)
+		ep.containerIfName = "net1"
+		annotation := nativevpc.SecurityGroupAnnotationKey("net1")
+		pod := func(sgs string) *slim_corev1.Pod {
+			return &slim_corev1.Pod{ObjectMeta: slim_metav1.ObjectMeta{Annotations: map[string]string{annotation: sgs}}}
+		}
+		a, b := pod(`["a"]`), pod(`["b"]`)
+		ep.SetPod(a)
+		require.True(t, ep.SyncSecurityGroupLabelsFromPod(a))
+		_, err := ep.metadataResolver(t.Context(), restored, true, nil, func(_, _, _ string) (*slim_corev1.Pod, *K8sMetadata, error) {
+			return b, &K8sMetadata{}, nil
+		})
+		require.NoError(t, err)
+		require.Same(t, b, ep.GetPod())
+		require.NotContains(t, ep.labels.IdentityLabels(), labels.SGKeyPrefix+"a")
+		require.Contains(t, ep.labels.IdentityLabels(), labels.SGKeyPrefix+"b")
+
+		// The watcher unbinds b after the resolver captured b but before it applies it.
+		empty := pod(`[]`)
+		_, err = ep.metadataResolver(t.Context(), restored, true, nil, func(_, _, _ string) (*slim_corev1.Pod, *K8sMetadata, error) {
+			ep.UpdateSecurityGroupIdentityLabels(empty, labels.Labels{})
+			return b, &K8sMetadata{}, nil
+		})
+		require.ErrorContains(t, err, "stale pod metadata")
+		require.Same(t, empty, ep.GetPod())
+		require.NotContains(t, ep.labels.IdentityLabels(), labels.SGKeyPrefix+"b")
+	}
 }
 
 func TestMetadataRetryKeepsNativeVPCIdentityLabels(t *testing.T) {
@@ -99,33 +154,27 @@ func TestMetadataRetryKeepsNativeVPCIdentityLabels(t *testing.T) {
 	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
 	option.Config.EnableNativeVPC = true
 
-	ep := &Endpoint{containerIfName: "net1", VNIID: 7, labels: labels.NewOpLabels()}
-	ep.logger.Store(hivetest.Logger(t))
+	ep := newMetadataResolverEndpoint(t, setupEndpointSuite(t))
 	ep.labels.OrchestrationIdentity.MergeLabels(labels.Labels{
-		labels.VNIKey:       labels.NewLabel(labels.VNIKey, "7", labels.LabelSourceVNI),
-		labels.InterfaceKey: labels.NewLabel(labels.InterfaceKey, "net1", labels.LabelSourceInterface),
-		"io-cilium-sg-sg-a": labels.NewLabel("io-cilium-sg-sg-a", "true", labels.LabelSourceSG),
+		labels.VNIKey:                      labels.NewLabel(labels.VNIKey, "7", labels.LabelSourceVNI),
+		labels.InterfaceKey:                labels.NewLabel(labels.InterfaceKey, "net1", labels.LabelSourceInterface),
+		"las.qiniu.io/security-group-sg-a": labels.NewLabel("las.qiniu.io/security-group-sg-a", "true", labels.LabelSourceSG),
 	})
 
-	identityLabels := labels.Labels{
-		labels.IDNameInit: labels.NewLabel(labels.IDNameInit, "", labels.LabelSourceReserved),
-	}
-	ep.unconditionalRLock()
-	for key, label := range ep.labels.IdentityLabels() {
-		if label.Source == labels.LabelSourceVNI || label.Source == labels.LabelSourceInterface || label.Source == labels.LabelSourceSG {
-			identityLabels[key] = label
-		}
-	}
-	ep.runlock()
-
-	ep.unconditionalLock()
-	ep.replaceIdentityLabels(labels.LabelSourceAny, identityLabels)
-	ep.unlock()
+	fetchErr := errors.New("metadata unavailable")
+	_, err := ep.metadataResolver(t.Context(), false, true, nil, func(_, _, _ string) (*slim_corev1.Pod, *K8sMetadata, error) {
+		b, err := nativevpc.SecurityGroupIdentityLabels([]string{"sg-b"})
+		require.NoError(t, err)
+		ep.UpdateSecurityGroupIdentityLabels(&slim_corev1.Pod{}, b)
+		return nil, nil, fetchErr
+	})
+	require.ErrorIs(t, err, fetchErr)
 
 	require.Contains(t, ep.labels.IdentityLabels(), labels.IDNameInit)
 	require.Equal(t, "7", ep.labels.IdentityLabels()[labels.VNIKey].Value)
 	require.Equal(t, "net1", ep.labels.IdentityLabels()[labels.InterfaceKey].Value)
-	require.Contains(t, ep.labels.IdentityLabels(), "io-cilium-sg-sg-a")
+	require.NotContains(t, ep.labels.IdentityLabels(), labels.SGKeyPrefix+"sg-a")
+	require.Contains(t, ep.labels.IdentityLabels(), labels.SGKeyPrefix+"sg-b")
 }
 
 func TestValidateNativeVPCIdentityLabels(t *testing.T) {
@@ -139,6 +188,42 @@ func TestValidateNativeVPCIdentityLabels(t *testing.T) {
 	require.NoError(t, ValidateNativeVPCIdentityLabels(labels.Labels{
 		"app": labels.NewLabel("app", "web", labels.LabelSourceK8s),
 	}))
+}
+
+func TestRestoreLegacyCustomSecurityGroup(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+
+	key := labels.SGKeyPrefix + "sg-a"
+	for _, secondary := range []bool{false, true} {
+		op := labels.NewOpLabels()
+		op.Custom = labels.Map2Labels(map[string]string{key: "true", "app": "web"}, labels.LabelSourceK8s)
+		op.OrchestrationInfo = labels.Map2Labels(map[string]string{key: "true", "note": "keep"}, labels.LabelSourceK8s)
+		ep := &Endpoint{}
+		ep.logger.Store(hivetest.Logger(t))
+		ep.fromSerializedEndpoint(&serializableEndpoint{ContainerIfName: "nic0", DisableLegacyIdentifiers: secondary, Labels: op})
+		pod := &slim_corev1.Pod{ObjectMeta: slim_metav1.ObjectMeta{Labels: map[string]string{key: "true"}}}
+
+		rev := ep.identityRevision
+		require.True(t, ep.SyncSecurityGroupLabelsFromPod(pod))
+		require.Greater(t, ep.identityRevision, rev)
+		require.NotContains(t, ep.labels.Custom, key)
+		require.Equal(t, "web", ep.labels.Custom["app"].Value)
+		require.Equal(t, "keep", ep.labels.OrchestrationInfo["note"].Value)
+		// restoreIdentity feeds AllLabels (not IdentityLabels) to the allocator filter.
+		if secondary {
+			require.NotContains(t, ep.labels.AllLabels(), key)
+			require.NotContains(t, ep.labels.IdentityLabels(), key)
+			pod.Annotations = map[string]string{nativevpc.SecurityGroupAnnotationKey("nic0"): `["sg-a"]`}
+			require.True(t, ep.SyncSecurityGroupLabelsFromPod(pod))
+		}
+		require.Equal(t, labels.LabelSourceSG, ep.labels.AllLabels()[key].Source)
+		require.False(t, ep.SyncSecurityGroupLabelsFromPod(pod))
+		pod.Labels, pod.Annotations = nil, nil
+		require.True(t, ep.SyncSecurityGroupLabelsFromPod(pod))
+		require.NotContains(t, ep.labels.IdentityLabels(), key)
+	}
 }
 
 func TestRestoreSecurityGroupLabelsRespectMode(t *testing.T) {
@@ -159,11 +244,11 @@ func TestRestoreSecurityGroupLabelsRespectMode(t *testing.T) {
 	option.Config.EnableNativeVPC = true
 	ep := &Endpoint{}
 	ep.fromSerializedEndpoint(newSerialized(true))
-	require.Contains(t, ep.labels.OrchestrationIdentity, "io-cilium-sg-sg-a")
+	require.Contains(t, ep.labels.OrchestrationIdentity, "las.qiniu.io/security-group-sg-a")
 
 	option.Config.EnableNativeVPC = false
 	ep = &Endpoint{}
 	ep.fromSerializedEndpoint(newSerialized(true))
-	require.NotContains(t, ep.labels.OrchestrationIdentity, "io-cilium-sg-sg-a")
-	require.NotContains(t, ep.labels.Disabled, "io-cilium-sg-sg-a")
+	require.NotContains(t, ep.labels.OrchestrationIdentity, "las.qiniu.io/security-group-sg-a")
+	require.NotContains(t, ep.labels.Disabled, "las.qiniu.io/security-group-sg-a")
 }

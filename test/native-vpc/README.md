@@ -84,7 +84,7 @@ not require Multus PTP.
   annotations and therefore no SG labels;
 - baseline traffic works on same-interface and forced cross-interface paths;
 - adding a SG list annotation creates one
-  ``sg:io-cilium-sg-<sg-key>=true`` identity label per SG/NP on the matching
+  ``sg:las.qiniu.io/security-group-<sg-key>=true`` identity label per SG/NP on the matching
   interface only;
 - CNPs selecting SG labels enforce the per-NIC policy matrix, including the
   union of two SGs on one interface and denial of cross-interface paths;
