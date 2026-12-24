@@ -1194,9 +1194,19 @@ func (e *Endpoint) getK8sPodLabels() labels.Labels {
 	return k8sEPPodLabels
 }
 
+func newMetadataResolverEndpoint(t *testing.T, s *EndpointSuite) *Endpoint {
+	t.Helper()
+	logger := hivetest.Logger(t)
+	model := newTestEndpointModel(100, StateWaitingForIdentity)
+	kvstoreSync := ipcache.NewIPIdentitySynchronizer(logger, kvstore.SetupDummy(t, kvstore.DisabledBackendName), testipcache.NewMockIPCache())
+	ep, err := NewEndpointFromChangeModel(t.Context(), logger, nil, &MockEndpointBuildQueue{}, nil, s.orchestrator, nil, &fakeTypes.BandwidthManager{}, nil, identitymanager.NewIDManager(logger), nil, nil, s.repo, testipcache.NewMockIPCache(), &FakeEndpointProxy{}, testidentity.NewMockIdentityAllocator(nil), ctmap.NewFakeGCRunner(), kvstoreSync, model, fakeTypes.WireguardConfig{}, fakeTypes.IPsecConfig{}, nil, nil)
+	require.NoError(t, err)
+	ep.K8sNamespace, ep.K8sPodName, ep.K8sUID = "bar", "foo", "uid"
+	return ep
+}
+
 func TestMetadataResolver(t *testing.T) {
 	s := setupEndpointSuite(t)
-	logger := hivetest.Logger(t)
 
 	tests := []struct {
 		name            string
@@ -1231,14 +1241,8 @@ func TestMetadataResolver(t *testing.T) {
 	for _, restored := range []bool{false, true} {
 		for _, tt := range tests {
 			t.Run(fmt.Sprintf("%s (restored=%t)", tt.name, restored), func(t *testing.T) {
-				model := newTestEndpointModel(100, StateWaitingForIdentity)
-				kvstoreSync := ipcache.NewIPIdentitySynchronizer(logger, kvstore.SetupDummy(t, kvstore.DisabledBackendName), testipcache.NewMockIPCache())
-				ep, err := NewEndpointFromChangeModel(t.Context(), logger, nil, &MockEndpointBuildQueue{}, nil, s.orchestrator, nil, &fakeTypes.BandwidthManager{}, nil, identitymanager.NewIDManager(logger), nil, nil, s.repo, testipcache.NewMockIPCache(), &FakeEndpointProxy{}, testidentity.NewMockIdentityAllocator(nil), ctmap.NewFakeGCRunner(), kvstoreSync, model, fakeTypes.WireguardConfig{}, fakeTypes.IPsecConfig{}, nil, nil)
-				require.NoError(t, err)
-
-				ep.K8sNamespace, ep.K8sPodName, ep.K8sUID = "bar", "foo", "uid"
-
-				_, err = ep.metadataResolver(t.Context(), restored, true, labels.Labels{}, tt.resolveMetadata)
+				ep := newMetadataResolverEndpoint(t, s)
+				_, err := ep.metadataResolver(t.Context(), restored, true, labels.Labels{}, tt.resolveMetadata)
 				tt.assert(t, err)
 			})
 		}

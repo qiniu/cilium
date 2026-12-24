@@ -21,11 +21,10 @@ type fakeSecurityGroupLabelUpdater struct {
 	sgs       labels.Labels
 }
 
-func (f *fakeSecurityGroupLabelUpdater) GetContainerInterfaceName() string                 { return f.ifName }
-func (f *fakeSecurityGroupLabelUpdater) GetDisableLegacyIdentifiers() bool                 { return f.secondary }
-func (f *fakeSecurityGroupLabelUpdater) MarkNativeVPCSecurityGroupUpdate(*slim_corev1.Pod) {}
+func (f *fakeSecurityGroupLabelUpdater) GetContainerInterfaceName() string { return f.ifName }
+func (f *fakeSecurityGroupLabelUpdater) GetDisableLegacyIdentifiers() bool { return f.secondary }
 
-func (f *fakeSecurityGroupLabelUpdater) UpdateSecurityGroupIdentityLabels(sgLabels labels.Labels) bool {
+func (f *fakeSecurityGroupLabelUpdater) UpdateSecurityGroupIdentityLabels(_ *slim_corev1.Pod, sgLabels labels.Labels) bool {
 	f.updated = true
 	f.sgs = sgLabels
 	return true

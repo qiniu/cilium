@@ -488,8 +488,7 @@ func securityGroupLabelsChanged(oldPod, newPod *slim_corev1.Pod) bool {
 type securityGroupLabelUpdater interface {
 	GetContainerInterfaceName() string
 	GetDisableLegacyIdentifiers() bool
-	UpdateSecurityGroupIdentityLabels(labels.Labels) bool
-	MarkNativeVPCSecurityGroupUpdate(*slim_corev1.Pod)
+	UpdateSecurityGroupIdentityLabels(*slim_corev1.Pod, labels.Labels) bool
 }
 
 // updateEndpointSecurityGroupLabels reconciles the SG identity labels of one
@@ -513,12 +512,7 @@ func updateEndpointSecurityGroupLabels(oldPod, newPod *slim_corev1.Pod, ep secur
 		return false, nil
 	}
 
-	// Mark the snapshot before changing labels so an in-flight metadata resolver
-	// cannot apply an older Pod after this watcher update.
-	ep.MarkNativeVPCSecurityGroupUpdate(newPod)
-	// The endpoint helper replaces only the SG label source and starts identity
-	// resolution when the set changes.
-	ep.UpdateSecurityGroupIdentityLabels(newLabels)
+	ep.UpdateSecurityGroupIdentityLabels(newPod, newLabels)
 	return true, nil
 }
 

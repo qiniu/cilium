@@ -1109,9 +1109,26 @@ func (e *Endpoint) syncSecurityGroupLabelsLocked(sgLabels labels.Labels) int {
 	if e.labels.OrchestrationIdentity == nil {
 		e.labels.OrchestrationIdentity = labels.Labels{}
 	}
+	removed := false
+	if option.Config.EnableNativeVPC {
+		// AllLabels merges info labels last when allocating the restored identity.
+		for key := range e.labels.OrchestrationInfo {
+			if strings.HasPrefix(key, labels.SGKeyPrefix) {
+				delete(e.labels.OrchestrationInfo, key)
+			}
+		}
+		// Older Pod watcher updates stored dynamically bound LAS groups in Custom.
+		for key := range e.labels.Custom {
+			if strings.HasPrefix(key, labels.SGKeyPrefix) {
+				delete(e.labels.Custom, key)
+				removed = true
+			}
+		}
+	}
 	for key, lbl := range e.labels.OrchestrationIdentity {
 		if strings.HasPrefix(key, labels.SGKeyPrefix) && lbl.Source != labels.LabelSourceSG {
 			delete(e.labels.OrchestrationIdentity, key)
+			removed = true
 		}
 	}
 	for key := range e.labels.Disabled {
@@ -1120,6 +1137,11 @@ func (e *Endpoint) syncSecurityGroupLabelsLocked(sgLabels labels.Labels) int {
 		}
 	}
 	rev := e.replaceIdentityLabels(labels.LabelSourceSG, sgLabels)
+	if removed && rev == 0 {
+		// Source-scoped replacement cannot see the removals above.
+		e.identityRevision++
+		rev = e.identityRevision
+	}
 	if rev != 0 {
 		e.nativeVPCSGRevision++
 	}
@@ -1135,11 +1157,16 @@ func (e *Endpoint) getNativeVPCSGRevision() uint64 {
 // UpdateSecurityGroupIdentityLabels replaces the endpoint's SG identity labels
 // and starts identity resolution when the set changed. It is used after a Pod
 // annotation update by the Pod watcher.
-func (e *Endpoint) UpdateSecurityGroupIdentityLabels(sgLabels labels.Labels) bool {
+func (e *Endpoint) UpdateSecurityGroupIdentityLabels(pod *slim_corev1.Pod, sgLabels labels.Labels) bool {
 	if err := e.lockAlive(); err != nil {
 		return false
 	}
+	e.SetPod(pod)
 	rev := e.syncSecurityGroupLabelsLocked(sgLabels)
+	if rev == 0 {
+		// A newer snapshot still invalidates in-flight metadata reads.
+		e.nativeVPCSGRevision++
+	}
 	e.unlock()
 	if rev == 0 {
 		return false
@@ -1745,25 +1772,6 @@ func (e *Endpoint) SetPod(pod *slim_corev1.Pod) {
 	e.pod.Store(pod)
 }
 
-func (e *Endpoint) setPodIfNativeVPCSGRevision(pod *slim_corev1.Pod, revision uint64) bool {
-	e.unconditionalLock()
-	defer e.unlock()
-	if e.nativeVPCSGRevision != revision {
-		return false
-	}
-	e.pod.Store(pod)
-	return true
-}
-
-// MarkNativeVPCSecurityGroupUpdate records a newer Pod snapshot so an in-flight
-// metadata resolver cannot overwrite the watcher's SG assignment.
-func (e *Endpoint) MarkNativeVPCSecurityGroupUpdate(pod *slim_corev1.Pod) {
-	e.pod.Store(pod)
-	e.unconditionalLock()
-	e.nativeVPCSGRevision++
-	e.unlock()
-}
-
 // GetPod retrieves the pod related to this endpoint
 func (e *Endpoint) GetPod() *slim_corev1.Pod {
 	return e.pod.Load()
@@ -2315,16 +2323,21 @@ func (e *Endpoint) metadataResolver(ctx context.Context,
 			// Keep Cilium-owned native-vpc dimensions across a metadata retry.
 			// Replacing everything with reserved:init would discard a validated
 			// SG assignment made during endpoint creation.
+			if lockErr := e.lockAlive(); lockErr != nil {
+				return false, lockErr
+			}
 			if option.Config.EnableNativeVPC {
-				e.unconditionalRLock()
 				for key, lbl := range e.labels.IdentityLabels() {
 					if lbl.Source == labels.LabelSourceVNI || lbl.Source == labels.LabelSourceInterface || lbl.Source == labels.LabelSourceSG {
 						identityLabels[key] = lbl
 					}
 				}
-				e.runlock()
 			}
-			regenTriggered := e.UpdateLabels(ctx, labels.LabelSourceAny, identityLabels, nil, true)
+			rev := e.updateLabelsLocked(labels.LabelSourceAny, identityLabels, nil)
+			e.unlock()
+			if rev != 0 {
+				regenTriggered = e.runIdentityResolver(ctx, true, 0)
+			}
 			if blocking {
 				return regenTriggered, err
 			}
@@ -2336,14 +2349,8 @@ func (e *Endpoint) metadataResolver(ctx context.Context,
 	// labels.
 	controllerBaseLabels.MergeLabels(k8sMetadata.IdentityLabels)
 
-	// A Pod watcher may have applied a newer SG annotation while this metadata
-	// request was in flight. Do not let this stale snapshot overwrite it.
 	if option.Config.EnableNativeVPC {
-		if currentPod := e.GetPod(); currentPod != nil &&
-			nativevpc.SecurityGroupAnnotationsChanged(currentPod.Annotations, pod.Annotations) {
-			return false, fmt.Errorf("stale pod metadata for native-vpc security groups")
-		}
-		if !e.setPodIfNativeVPCSGRevision(pod, startSGRevision) {
+		if e.getNativeVPCSGRevision() != startSGRevision {
 			return false, fmt.Errorf("stale pod metadata for native-vpc security groups")
 		}
 	} else {
@@ -2413,8 +2420,16 @@ func (e *Endpoint) metadataResolver(ctx context.Context,
 	// subnet key).
 	labelsChanged := false
 	var existingSGLabels labels.Labels
-	e.unconditionalLock()
+	if err := e.lockAlive(); err != nil {
+		return false, err
+	}
 	if option.Config.EnableNativeVPC {
+		// Compare revisions, not annotations: the fetched Pod may itself be newer.
+		if e.nativeVPCSGRevision != startSGRevision {
+			e.unlock()
+			return false, fmt.Errorf("stale pod metadata for native-vpc security groups")
+		}
+		e.SetPod(pod)
 		// Remove the semantically-wrong legacy "vpc:vpc=<vni>" label on
 		// upgrade. Also remove the current VNI label when VNI resets to 0.
 		// These are real removals (not ModifyIdentityLabels, whose delete moves
@@ -2452,7 +2467,6 @@ func (e *Endpoint) metadataResolver(ctx context.Context,
 	if rev, _ := e.syncInterfaceIdentityLabelLocked(); rev != 0 {
 		labelsChanged = true
 	}
-	e.unlock()
 
 	if option.Config.EnableNativeVPC {
 		if vni := e.GetVNIID(); vni > 0 {
@@ -2473,20 +2487,11 @@ func (e *Endpoint) metadataResolver(ctx context.Context,
 		}
 	}
 
-	updateTriggered := e.UpdateLabels(ctx, source, controllerBaseLabels, k8sMetadata.InfoLabels, blocking)
-	// The watcher may have updated SG labels while UpdateLabels was running.
-	// Re-read the endpoint's current Pod snapshot so this resolver cannot leave
-	// the newer assignment overwritten by its stale snapshot.
-	if option.Config.EnableNativeVPC && e.getNativeVPCSGRevision() != startSGRevision {
-		if currentPod := e.GetPod(); currentPod != nil {
-			e.syncSecurityGroupLabelsFromPodAtRevision(currentPod, e.getNativeVPCSGRevision())
-		}
-	}
-	if labelsChanged && !updateTriggered {
-		e.Logger(resolveLabels).Info("Updated native-vpc identity label during metadata reconciliation")
+	rev := e.updateLabelsLocked(source, controllerBaseLabels, k8sMetadata.InfoLabels)
+	e.unlock()
+	if labelsChanged || rev != 0 {
 		regenTriggered = e.runIdentityResolver(ctx, blocking, 0)
 	}
-	regenTriggered = updateTriggered || regenTriggered
 
 	// If SIP setting changed but UpdateLabels did not trigger regeneration (e.g., during
 	// endpoint restore or when identity labels are unchanged), we must explicitly trigger
@@ -2753,6 +2758,15 @@ func (e *Endpoint) UpdateLabels(ctx context.Context, sourceFilter string, identi
 		return false
 	}
 
+	rev := e.updateLabelsLocked(sourceFilter, identityLabels, infoLabels)
+	e.unlock()
+	if rev != 0 {
+		return e.runIdentityResolver(ctx, blocking, 0)
+	}
+	return false
+}
+
+func (e *Endpoint) updateLabelsLocked(sourceFilter string, identityLabels, infoLabels labels.Labels) int {
 	e.replaceInformationLabels(sourceFilter, infoLabels)
 	// replace identity labels and update the identity if labels have changed
 	rev := e.replaceIdentityLabels(sourceFilter, identityLabels)
@@ -2776,12 +2790,7 @@ func (e *Endpoint) UpdateLabels(ctx context.Context, sourceFilter string, identi
 		rev = e.replaceIdentityLabels(labels.LabelSourceAny, idLabls)
 	}
 
-	e.unlock()
-	if rev != 0 {
-		return e.runIdentityResolver(ctx, blocking, 0)
-	}
-
-	return false
+	return rev
 }
 
 // UpdateLabelsFrom is a convenience function to update an endpoint's identity

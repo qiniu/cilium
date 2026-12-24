@@ -68,7 +68,7 @@ cleanup() {
 trap cleanup EXIT
 
 cep_labels() {
-  kubectl -n "$NS" get cep "$1" -o jsonpath='{.status.identity.labels}' 2>/dev/null || echo '[]'
+  kubectl -n "$NS" get cep "$1" -o jsonpath='{.status.identity.labels}' 2>/dev/null
 }
 
 wait_cep_labels() {
@@ -85,8 +85,14 @@ wait_cep_labels_absent() {
   local cep=$1 labels
   shift
   for _ in $(seq 1 60); do
-    labels=$(cep_labels "$cep")
-    if ! python3 -c 'import json,sys; got=set(json.loads(sys.argv[1])); sys.exit(0 if any(x in got for x in sys.argv[2:]) else 1)' "$labels" "$@"; then
+    if labels=$(cep_labels "$cep") && [[ -n "$labels" ]] &&
+      python3 -c '
+import json, sys
+labels = json.loads(sys.argv[1])
+def key(label): return label.split(":", 1)[-1].split("=", 1)[0]
+expected = {key(label) for label in sys.argv[2:]}
+sys.exit(not (isinstance(labels, list) and expected.isdisjoint(map(key, labels))))
+' "$labels" "$@"; then
       return 0
     fi
     sleep 1
@@ -97,7 +103,7 @@ wait_cep_labels_absent() {
 labels_contain() {
   local cep=$1 labels
   shift
-  labels=$(cep_labels "$cep")
+  labels=$(cep_labels "$cep") && [[ -n "$labels" ]] || return 1
   python3 -c 'import json,sys; got=set(json.loads(sys.argv[1])); sys.exit(0 if all(x in got for x in sys.argv[2:]) else 1)' "$labels" "$@"
 }
 
@@ -120,6 +126,7 @@ run_case() {
       kubectl -n "$NS" exec "$SERVER" -- "${SERVER_IP_CMD[@]}" route replace "$CLIENT_NET2/32" via "$GATEWAY_NET1" dev net1 src "$SERVER_NET1" >/dev/null
       target=$SERVER_NET1
       ;;
+    eth0-eth0) target=$SERVER_POD_IP ;;
     net1-net1) target=$SERVER_NET1 ;;
     net2-net2) target=$SERVER_NET2 ;;
     *) fail "unexpected interface pair ${src_if}-${dst_if}"; return 1 ;;
@@ -187,8 +194,8 @@ pod_annotations() {
   fi
   # The JSON network-selection form lets Multus pass distinct CNI_IFNAMEs
   # to the two delegates. `interface` is the NetworkSelectionElement field.
-  printf "    k8s.v1.cni.cncf.io/networks: '[{\"name\":\"%s/%s\",\"interface\":\"net1\"},{\"name\":\"%s/%s\",\"interface\":\"net2\"}]'\\n" \
-    "$NS" "$net1_provider" "$NS" "$net2_provider"
+  printf "    k8s.v1.cni.cncf.io/networks: '[{\"name\":\"%s\",\"interface\":\"net1\"},{\"name\":\"%s\",\"interface\":\"net2\"}]'\\n" \
+    "$net1_provider" "$net2_provider"
 }
 
 client_annotations=$(pod_annotations client "$CLIENT_NET1" "$CLIENT_NET2")
@@ -345,11 +352,8 @@ EOF
 
 SERVER_POD_IP=$(kubectl -n "$NS" get pod "$SERVER" -o jsonpath='{.status.podIP}')
 sleep 2
-if kubectl -n "$NS" exec "$CLIENT" -- wget -T 3 -q -O /dev/null "http://${SERVER_POD_IP}:8080/" >/dev/null 2>&1; then
-  pass "legacy LAS CNP matches the eth0 endpoint"
-else
-  fail "legacy LAS CNP did not match the eth0 endpoint"
-fi
+run_case "legacy LAS CNP allows eth0:8080" eth0 eth0 8080 allow
+run_case "legacy LAS CNP denies eth0:9090" eth0 eth0 9090 deny
 
 log "checking legacy Pod-label updates on eth0"
 kubectl -n "$NS" label pod "$CLIENT" 'las.qiniu.io/security-group-sg-runtime=true' >/dev/null
@@ -419,6 +423,16 @@ wait_cep_labels "$CLIENT.7.net1" 'sg:las.qiniu.io/security-group-sg-client-net1=
 wait_cep_labels "$SERVER.7.net1" 'sg:las.qiniu.io/security-group-sg-server-net1=true' && pass "server SG label survived agent restart" || fail "server SG label lost on restart"
 run_case "post-restart client net1 -> server net1:8080" net1 net1 8080 allow
 run_case "post-restart client net1 -> server net1:9090" net1 net1 9090 deny
+run_case "post-restart legacy SG allows eth0:8080" eth0 eth0 8080 allow
+
+log "unbinding and rebinding the legacy peer after restart"
+kubectl -n "$NS" label pod "$CLIENT" 'las.qiniu.io/security-group-sg-legacy-' >/dev/null
+wait_cep_labels_absent "$CLIENT" 'sg:las.qiniu.io/security-group-sg-legacy=true' || fail "legacy SG was not removed"
+run_case "unbound legacy peer cannot reach eth0:8080" eth0 eth0 8080 deny
+run_case "legacy unbind leaves net1 policy intact" net1 net1 8080 allow
+kubectl -n "$NS" label pod "$CLIENT" 'las.qiniu.io/security-group-sg-legacy=true' >/dev/null
+wait_cep_labels "$CLIENT" 'sg:las.qiniu.io/security-group-sg-legacy=true' || fail "legacy SG was not rebound"
+run_case "rebound legacy peer can reach eth0:8080" eth0 eth0 8080 allow
 
 reset_routes
 summary
