@@ -68,8 +68,7 @@ func TestSecurityGroupLabelSelectorMatch(t *testing.T) {
 
 	// Ensure the maximum supported SG key still produces a valid source-less
 	// selector (the "any." prefix is added by Cilium's selector sanitizer).
-	maxSGKey := strings.Repeat("a", 46)
-	require.Len(t, labels.LabelSourceAny+"."+labels.SGKeyPrefix+maxSGKey, 63)
+	maxSGKey := strings.Repeat("a", 48)
 	maxSelector := selector(map[string]string{labels.SGKeyPrefix + maxSGKey: "true"})
 	require.True(t, maxSelector.Matches(endpointLabels("net1", maxSGKey)))
 

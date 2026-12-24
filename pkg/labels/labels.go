@@ -189,16 +189,15 @@ const (
 	InterfaceKey = "io-cilium-native-vpc-interface"
 
 	// LabelSourceSG is the label source for native-vpc security group
-	// identity labels of the form "sg:io-cilium-sg-<sg-key>=true". Each
+	// identity labels of the form "sg:las.qiniu.io/security-group-<sg-key>=true". Each
 	// security group attached to a Pod interface gets its own label, so a CNP
 	// can select endpoints by security group without a list-valued label.
 	LabelSourceSG = "sg"
 
 	// SGKeyPrefix is the internal label key prefix used with LabelSourceSG. A
-	// security group key is added after this prefix; the resulting key must be
-	// usable by a source-less CNP selector ("any.<key>" must remain <= 63
-	// characters).
-	SGKeyPrefix = "io-cilium-sg-"
+	// security group key is added after this prefix and forms a qualified
+	// Kubernetes label name compatible with LAS-generated CNP selectors.
+	SGKeyPrefix = "las.qiniu.io/security-group-"
 
 	// LabelSourceReservedKeyPrefix is the prefix of a reserved label
 	LabelSourceReservedKeyPrefix = LabelSourceReserved + "."

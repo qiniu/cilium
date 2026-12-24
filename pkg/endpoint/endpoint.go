@@ -1155,7 +1155,7 @@ func (e *Endpoint) syncSecurityGroupLabelsFromPodAtRevision(pod *slim_corev1.Pod
 	sgLabels := labels.Labels{}
 	if option.Config.EnableNativeVPC {
 		var err error
-		sgLabels, _, err = nativevpc.SecurityGroupIdentityLabelsFromPod(pod, e.containerIfName)
+		sgLabels, _, err = nativevpc.SecurityGroupIdentityLabelsFromPod(pod, e.containerIfName, !e.disableLegacyIdentifiers)
 		if err != nil {
 			e.getLogger().Error(
 				"Invalid native-vpc security group annotation; keeping the last known security group labels",
@@ -2356,7 +2356,7 @@ func (e *Endpoint) metadataResolver(ctx context.Context,
 		sgErr    error
 	)
 	if option.Config.EnableNativeVPC {
-		sgLabels, _, sgErr = nativevpc.SecurityGroupIdentityLabelsFromPod(pod, e.containerIfName)
+		sgLabels, _, sgErr = nativevpc.SecurityGroupIdentityLabelsFromPod(pod, e.containerIfName, !e.disableLegacyIdentifiers)
 		if sgErr != nil {
 			e.Logger(resolveLabels).Error(
 				"Invalid native-vpc security group annotation; keeping the last known security group labels",

@@ -15,12 +15,14 @@ import (
 )
 
 type fakeSecurityGroupLabelUpdater struct {
-	ifName  string
-	updated bool
-	sgs     labels.Labels
+	ifName    string
+	secondary bool
+	updated   bool
+	sgs       labels.Labels
 }
 
 func (f *fakeSecurityGroupLabelUpdater) GetContainerInterfaceName() string                 { return f.ifName }
+func (f *fakeSecurityGroupLabelUpdater) GetDisableLegacyIdentifiers() bool                 { return f.secondary }
 func (f *fakeSecurityGroupLabelUpdater) MarkNativeVPCSecurityGroupUpdate(*slim_corev1.Pod) {}
 
 func (f *fakeSecurityGroupLabelUpdater) UpdateSecurityGroupIdentityLabels(sgLabels labels.Labels) bool {
@@ -31,6 +33,10 @@ func (f *fakeSecurityGroupLabelUpdater) UpdateSecurityGroupIdentityLabels(sgLabe
 
 func securityGroupTestPod(annotations map[string]string) *slim_corev1.Pod {
 	return &slim_corev1.Pod{ObjectMeta: slim_metav1.ObjectMeta{Annotations: annotations}}
+}
+
+func securityGroupTestPodWithLabels(labels map[string]string) *slim_corev1.Pod {
+	return &slim_corev1.Pod{ObjectMeta: slim_metav1.ObjectMeta{Labels: labels}}
 }
 
 func TestUpdateEndpointSecurityGroupLabels(t *testing.T) {
@@ -53,10 +59,10 @@ func TestUpdateEndpointSecurityGroupLabels(t *testing.T) {
 	require.True(t, updated)
 	require.True(t, endpoint.updated)
 	require.Equal(t, labels.Labels{
-		"io-cilium-sg-sg-a": labels.NewLabel("io-cilium-sg-sg-a", "true", labels.LabelSourceSG),
-		"io-cilium-sg-sg-b": labels.NewLabel("io-cilium-sg-sg-b", "true", labels.LabelSourceSG),
+		"las.qiniu.io/security-group-sg-a": labels.NewLabel("las.qiniu.io/security-group-sg-a", "true", labels.LabelSourceSG),
+		"las.qiniu.io/security-group-sg-b": labels.NewLabel("las.qiniu.io/security-group-sg-b", "true", labels.LabelSourceSG),
 	}, endpoint.sgs)
-	require.NotContains(t, endpoint.sgs, "io-cilium-sg-sg-c", "only the endpoint's interface annotation applies")
+	require.NotContains(t, endpoint.sgs, "las.qiniu.io/security-group-sg-c", "only the endpoint's interface annotation applies")
 
 	// No effective change for net1, despite net2 changing.
 	endpoint.updated = false
@@ -84,4 +90,40 @@ func TestUpdateEndpointSecurityGroupLabels(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, updated)
 	require.False(t, endpoint.updated)
+}
+
+func TestSecurityGroupLabelChangeTriggersPodUpdatePredicate(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+	// updateK8sPodV1 uses this predicate before StripPodSpecialLabels filters
+	// the legacy label from ordinary Pod identity updates.
+	require.True(t, securityGroupLabelsChanged(
+		securityGroupTestPodWithLabels(map[string]string{"las.qiniu.io/security-group-sg-a": "true"}),
+		securityGroupTestPodWithLabels(map[string]string{"las.qiniu.io/security-group-sg-b": "true"}),
+	))
+}
+
+func TestUpdateEndpointSecurityGroupLabelsUsesLegacyLabelsForEth0(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+
+	oldPod := securityGroupTestPod(nil)
+	oldPod.Labels = map[string]string{"las.qiniu.io/security-group-sg-a": "true"}
+	newPod := securityGroupTestPod(nil)
+	newPod.Labels = map[string]string{"las.qiniu.io/security-group-sg-b": "true"}
+
+	eth0 := &fakeSecurityGroupLabelUpdater{ifName: "eth0"}
+	updated, err := updateEndpointSecurityGroupLabels(oldPod, newPod, eth0)
+	require.NoError(t, err)
+	require.True(t, updated)
+	require.Contains(t, eth0.sgs, "las.qiniu.io/security-group-sg-b")
+	require.NotContains(t, eth0.sgs, "las.qiniu.io/security-group-sg-a")
+
+	net1 := &fakeSecurityGroupLabelUpdater{ifName: "net1", secondary: true}
+	updated, err = updateEndpointSecurityGroupLabels(oldPod, newPod, net1)
+	require.NoError(t, err)
+	require.False(t, updated)
+	require.Empty(t, net1.sgs)
 }
