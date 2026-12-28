@@ -401,6 +401,146 @@ func testAllocator(t *testing.T, maxID idpool.ID) {
 	allocator2.Delete()
 }
 
+func newConcurrentAllocationBackend(ctx context.Context, key AllocatorKey) *concurrentAllocationBackend {
+	b := &concurrentAllocationBackend{dummyBackend: newDummyBackend()}
+	// Another allocator publishes the key just after our first lookup misses.
+	b.onMiss = func() error {
+		if _, err := b.AllocateID(ctx, 2, key); err != nil {
+			return err
+		}
+		return b.dummyBackend.AcquireReference(ctx, 2, key, nil)
+	}
+	return b
+}
+
+func TestReuseConcurrentAllocation(t *testing.T) {
+	key := TestAllocatorKey("concurrent")
+	backend := newConcurrentAllocationBackend(t.Context(), key)
+	a, err := NewAllocator(hivetest.Logger(t), key, backend, WithMin(1), WithMax(2), WithMaxAllocAttempts(1), WithoutGC())
+	require.NoError(t, err)
+	defer a.Delete()
+
+	id, isNew, firstUse, err := a.Allocate(t.Context(), key)
+	require.NoError(t, err)
+	require.Equal(t, idpool.ID(2), id)
+	require.False(t, isNew)
+	require.True(t, firstUse)
+	require.Equal(t, key, a.localKeys.getVerifiedIDs()[id])
+	available, _, _ := a.selectAvailableID()
+	require.Equal(t, idpool.ID(1), available)
+	last, err := a.Release(t.Context(), key)
+	require.NoError(t, err)
+	require.True(t, last)
+}
+
+func TestConcurrentAllocationRollback(t *testing.T) {
+	key := TestAllocatorKey("concurrent")
+	backend := newConcurrentAllocationBackend(t.Context(), key)
+	backend.referenceErr = errors.New("reference failed")
+	a, err := NewAllocator(hivetest.Logger(t), key, backend, WithMin(1), WithMax(2), WithMaxAllocAttempts(1), WithoutGC())
+	require.NoError(t, err)
+	defer a.Delete()
+
+	_, _, _, err = a.Allocate(t.Context(), key)
+	require.ErrorIs(t, err, backend.referenceErr)
+	require.Equal(t, idpool.NoID, a.localKeys.lookupKey(key.GetKey()))
+	available, _, _ := a.selectAvailableID()
+	require.Equal(t, idpool.ID(1), available)
+}
+
+func TestConcurrentAllocationLostLock(t *testing.T) {
+	ctx := t.Context()
+	key := TestAllocatorKey("concurrent")
+	backend := newConcurrentAllocationBackend(ctx, key)
+	backend.lookupErr = kvstore.ErrLockLeaseExpired
+	a, err := NewAllocator(hivetest.Logger(t), key, backend, WithMin(1), WithMax(2), WithMaxAllocAttempts(1), WithoutGC())
+	require.NoError(t, err)
+	defer a.Delete()
+
+	// Even though the cache now contains ID 2, the final lookup must validate the lock.
+	_, _, _, err = a.Allocate(ctx, key)
+	require.ErrorIs(t, err, kvstore.ErrLockLeaseExpired)
+	require.Equal(t, idpool.NoID, a.localKeys.lookupKey(key.GetKey()))
+	available, _, _ := a.selectAvailableID()
+	require.Equal(t, idpool.ID(1), available)
+	a.idPool.Release(available)
+
+	backend.lookupErr = nil
+	id, isNew, firstUse, err := a.Allocate(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, idpool.ID(2), id)
+	require.False(t, isNew)
+	require.True(t, firstUse)
+	last, err := a.Release(ctx, key)
+	require.NoError(t, err)
+	require.True(t, last)
+}
+
+type concurrentAllocationBackend struct {
+	*dummyBackend
+	lookupErr    error
+	onMiss       func() error
+	referenceErr error
+}
+
+func (b *concurrentAllocationBackend) GetIfLocked(ctx context.Context, key AllocatorKey, lock kvstore.KVLocker) (idpool.ID, error) {
+	if onMiss := b.onMiss; onMiss != nil {
+		b.onMiss = nil
+		return idpool.NoID, onMiss()
+	}
+	if b.lookupErr != nil {
+		return idpool.NoID, b.lookupErr
+	}
+	return b.dummyBackend.GetIfLocked(ctx, key, lock)
+}
+
+func (b *concurrentAllocationBackend) AcquireReference(ctx context.Context, id idpool.ID, key AllocatorKey, lock kvstore.KVLocker) error {
+	if b.referenceErr != nil {
+		return b.referenceErr
+	}
+	return b.dummyBackend.AcquireReference(ctx, id, key, lock)
+}
+
+func TestReuseConcurrentLocalAllocation(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failReference=%t", fail), func(t *testing.T) {
+			ctx := t.Context()
+			key := TestAllocatorKey("shared")
+			backend := &concurrentAllocationBackend{dummyBackend: newDummyBackend()}
+			a, err := NewAllocator(hivetest.Logger(t), key, backend, WithMax(5), WithMaxAllocAttempts(1), WithoutGC())
+			require.NoError(t, err)
+			defer a.Delete()
+
+			// A second local request finishes between the first miss and slaveKeysMutex.Lock.
+			var existing idpool.ID
+			backend.onMiss = func() error {
+				id, _, _, err := a.Allocate(ctx, key)
+				existing = id
+				if fail {
+					backend.referenceErr = errors.New("reference failed")
+				}
+				return err
+			}
+			id, isNew, firstUse, err := a.Allocate(ctx, key)
+			if fail {
+				require.ErrorIs(t, err, backend.referenceErr)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, existing, id)
+				require.False(t, isNew)
+				require.False(t, firstUse)
+				last, err := a.Release(ctx, key)
+				require.NoError(t, err)
+				require.False(t, last)
+			}
+			require.Equal(t, key, a.localKeys.getVerifiedIDs()[existing])
+			last, err := a.Release(ctx, key)
+			require.NoError(t, err)
+			require.True(t, last)
+		})
+	}
+}
+
 func TestAllocateCached(t *testing.T) {
 	testAllocator(t, idpool.ID(256)) // enable use of local cache
 }
