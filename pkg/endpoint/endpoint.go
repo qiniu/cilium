@@ -2611,22 +2611,23 @@ func (e *Endpoint) RunRestoredMetadataResolver(resolveMetadata MetadataResolverC
 	e.RunMetadataResolver(true, false, nil, resolveMetadata)
 }
 
-// ModifyIdentityLabels changes the custom and orchestration identity labels of an endpoint.
-// Labels can be added or deleted. If a label change is performed, the
-// endpoint will receive a new identity and will be regenerated. Both of these
-// operations will happen in the background.
+func isNativeVPCIdentityLabel(key string, lbl labels.Label) bool {
+	return key == labels.VNIKey || key == labels.InterfaceKey || strings.HasPrefix(key, labels.SGKeyPrefix) ||
+		lbl.Source == labels.LabelSourceVNI || lbl.Source == labels.LabelSourceInterface || lbl.Source == labels.LabelSourceSG
+}
+
 // ValidateNativeVPCIdentityLabels rejects labels that are owned by the CNI or
 // Pod security-group annotation and must not be supplied through an API.
 func ValidateNativeVPCIdentityLabels(lbls labels.Labels) error {
 	for key, lbl := range lbls {
-		if key == labels.VNIKey || key == labels.InterfaceKey || strings.HasPrefix(key, labels.SGKeyPrefix) ||
-			lbl.Source == labels.LabelSourceVNI || lbl.Source == labels.LabelSourceInterface || lbl.Source == labels.LabelSourceSG {
+		if isNativeVPCIdentityLabel(key, lbl) {
 			return fmt.Errorf("native-vpc identity label %q is managed by Cilium", key)
 		}
 	}
 	return nil
 }
 
+// ModifyIdentityLabels changes custom and orchestration labels and resolves the new identity in the background.
 func (e *Endpoint) ModifyIdentityLabels(source string, addLabels, delLabels labels.Labels, updateJitter time.Duration) error {
 	if option.Config.EnableNativeVPC {
 		if err := ValidateNativeVPCIdentityLabels(addLabels); err != nil {

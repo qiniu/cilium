@@ -117,6 +117,7 @@ kubectl -n kube-system rollout status deploy/coredns --timeout=180s
 curl -fsSL https://raw.githubusercontent.com/k8snetworkplumbingwg/multus-cni/v4.2.3/deployments/multus-daemonset.yml \
   | sed 's/:snapshot/:v4.2.3/g' | kubectl apply -f -
 kubectl -n kube-system rollout status ds/kube-multus-ds --timeout=180s
+kubectl get crd network-attachment-definitions.k8s.cni.cncf.io >/dev/null
 
 # The kube-ovn controller deployment may carry a flag the running image does
 # not understand (--enable-port).  Drop it.
