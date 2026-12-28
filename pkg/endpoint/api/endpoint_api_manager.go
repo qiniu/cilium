@@ -593,16 +593,16 @@ func (m *endpointAPIManager) EndpointUpdate(id string, cfg *models.EndpointConfi
 // endpoint's labels.
 // Returns an HTTP response code and an error msg (or nil on success).
 func (m *endpointAPIManager) ModifyEndpointIdentityLabelsFromAPI(id string, add, del labels.Labels) (int, error) {
-	addLabels, _ := labelsfilter.Filter(add)
-	delLabels, _ := labelsfilter.Filter(del)
 	if option.Config.EnableNativeVPC {
-		if err := endpoint.ValidateNativeVPCIdentityLabels(addLabels); err != nil {
+		if err := endpoint.ValidateNativeVPCIdentityLabels(add); err != nil {
 			return PatchEndpointIDLabelsUpdateFailedCode, err
 		}
-		if err := endpoint.ValidateNativeVPCIdentityLabels(delLabels); err != nil {
+		if err := endpoint.ValidateNativeVPCIdentityLabels(del); err != nil {
 			return PatchEndpointIDLabelsUpdateFailedCode, err
 		}
 	}
+	addLabels, _ := labelsfilter.Filter(add)
+	delLabels, _ := labelsfilter.Filter(del)
 	if lbls := addLabels.FindReserved(); lbls != nil {
 		return PatchEndpointIDLabelsUpdateFailedCode, fmt.Errorf("Not allowed to add reserved labels: %s", lbls)
 	} else if lbls := delLabels.FindReserved(); lbls != nil {

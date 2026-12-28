@@ -15,6 +15,7 @@ import (
 	"github.com/cilium/cilium/pkg/k8s/slim/k8s/apis/labels"
 	"github.com/cilium/cilium/pkg/k8s/slim/k8s/apis/selection"
 	labelsPkg "github.com/cilium/cilium/pkg/labels"
+	"github.com/cilium/cilium/pkg/option"
 	"github.com/cilium/cilium/pkg/slices"
 )
 
@@ -209,6 +210,9 @@ func RemoveCiliumLabels(labels map[string]string) map[string]string {
 // object creation.
 func SanitizePodLabels(podLabels map[string]string, namespace nameLabelsGetter, serviceAccount, clusterName string) map[string]string {
 	sanitizedLabels := RemoveCiliumLabels(podLabels)
+	if option.Config.EnableNativeVPC {
+		delete(sanitizedLabels, labelsPkg.VNIKey)
+	}
 
 	// Sanitize namespace labels
 	for k, v := range namespace.GetLabels() {
@@ -238,7 +242,7 @@ func StripPodSpecialLabels(labels map[string]string) map[string]string {
 			continue
 		}
 		// Also ignore it if the key is a kubernetes namespace label.
-		if k == k8sconst.PodNamespaceLabel {
+		if k == k8sconst.PodNamespaceLabel || (option.Config.EnableNativeVPC && k == labelsPkg.VNIKey) {
 			continue
 		}
 		sanitizedLabels[k] = v

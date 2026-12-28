@@ -397,9 +397,9 @@ multiple SG bindings explicitly.
 
 LAS should order updates around the annotation: create or update the CNP before
 adding an SG key to the Pod annotation, and remove the SG key from the Pod
-annotation before deleting the CNP. This ordering reduces, but does not remove,
-a window because CNP import, Pod watching, identity resolution and datapath
-regeneration are asynchronous. LAS must wait for the policy to be imported and
+annotation before deleting the CNP. A successful API write or a matching CEP
+label alone does not prove enforcement: CNP import, Pod watching, identity
+resolution and datapath regeneration are asynchronous. LAS must wait for the policy to be imported and
 the endpoint identity update to be realized before relying on the new SG; when
 removing an SG, it must wait for identity and datapath convergence before
 deleting the CNP. A persistent default-deny policy is required if a zero-window
@@ -413,12 +413,12 @@ Lifecycle and compatibility
 * On endpoint creation, Cilium validates and parses the SG list for the
   endpoint's ``CNI_IFNAME``. A malformed list rejects endpoint creation (CNI
   ADD fails closed).
-* On restore, the persisted SG labels are kept if the Pod metadata is
-  unavailable; before the endpoint is exposed, a valid current Pod
-  annotation refreshes them. A malformed annotation keeps the last known SG
-  labels and logs an error.
-* On Pod annotation updates, the Pod watcher finds endpoints of the Pod by
-  interface name, replaces only labels from the ``sg`` source, and resolves a
+* On restore, Cilium rebuilds interface and VNI labels from endpoint state and
+  removes conflicting copies from custom, information and disabled labels.
+  Persisted ``sg`` labels survive until a valid Pod snapshot refreshes them.
+  A malformed annotation keeps the last known SG labels and logs an error.
+* On SG annotation or legacy LAS label updates, the Pod watcher evaluates
+  each interface independently and resolves a
   new identity/CEP when the SG set changes. Removed SG labels are deleted, not
   moved to ``Disabled``. A malformed new annotation leaves the previous labels
   intact.
@@ -426,8 +426,8 @@ Lifecycle and compatibility
   run, just as it removes the interface and VNI dimensions.
 * A CNP that does not mention an SG or interface label keeps its normal
   semantics and continues to select a matching Pod's endpoints. Existing CNPs
-  and single-interface Pods therefore remain compatible, and Pods without the
-  annotation get no SG labels.
+  using ordinary Pod labels therefore remain compatible. Without an SG
+  annotation, only the primary interface can inherit legacy LAS membership.
 * Numeric identities are de-duplicated by the complete label set. An endpoint
   with multiple SGs has one identity containing all its SG labels, not one
   identity per SG. The identity dimensions are

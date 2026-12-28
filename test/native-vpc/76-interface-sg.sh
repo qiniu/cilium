@@ -35,9 +35,10 @@ SERVER_NET2=10.203.2.12
 GATEWAY_NET1=10.203.1.1
 GATEWAY_NET2=10.203.2.1
 
-if ! kubectl get crd network-attachment-definitions.k8s.cni.cncf.io >/dev/null 2>&1; then
-  warn "multus is not installed: skipping per-interface SG E2E"
-  exit 0
+multus_crd=$(kubectl get crd network-attachment-definitions.k8s.cni.cncf.io --ignore-not-found -o name)
+if [[ -z "$multus_crd" ]]; then
+  echo 'SKIP: Multus is not installed' >&2
+  exit 77
 fi
 if [[ -z "$NODE" || -z "$AGENT" ]]; then
   fail "no Cilium agent found on the test node"
@@ -256,17 +257,16 @@ spec:
 EOF
 
 for pod in "$CLIENT" "$SERVER"; do
-  wait_for_pod "$NS" "$pod" 60 && pass "$pod is Running" || fail "$pod did not start"
+  kubectl -n "$NS" wait --for=condition=Ready "pod/$pod" --timeout=120s
+  pass "$pod is Ready"
 done
 
 CEPS=("$CLIENT" "$CLIENT.7.net1" "$CLIENT.7.net2" "$SERVER" "$SERVER.7.net1" "$SERVER.7.net2")
 for cep in "${CEPS[@]}"; do
-  ok=0
-  for _ in $(seq 1 60); do
-    if kubectl -n "$NS" get cep "$cep" >/dev/null 2>&1; then ok=1; break; fi
-    sleep 1
-  done
-  [[ $ok == 1 ]] && pass "CiliumEndpoint $cep exists" || fail "CiliumEndpoint $cep missing"
+  iface=eth0
+  if [[ $cep == *.7.* ]]; then iface=${cep##*.}; fi
+  wait_cep_labels "$cep" "interface:io-cilium-native-vpc-interface=$iface" \
+    && pass "$cep has interface $iface" || fail "$cep missing interface $iface"
 done
 
 for cep in "$CLIENT.7.net1" "$CLIENT.7.net2" "$SERVER.7.net1" "$SERVER.7.net2"; do
@@ -304,10 +304,10 @@ kind: CiliumNetworkPolicy
 metadata: {name: sg-server-net1, namespace: multus-sg-e2e}
 spec:
   endpointSelector:
-    matchLabels: {las.qiniu.io/security-group-sg-server-net1: "true"}
+    matchLabels: {las.qiniu.io/security-group-sg-server-net1: "true", io-cilium-native-vpc-interface: net1}
   ingress:
     - fromEndpoints:
-        - matchLabels: {las.qiniu.io/security-group-sg-client-net1: "true"}
+        - matchLabels: {las.qiniu.io/security-group-sg-client-net1: "true", io-cilium-native-vpc-interface: net1}
       toPorts:
         - ports: [{port: "8080", protocol: TCP}]
 ---
@@ -408,12 +408,23 @@ run_case "after removal client net1 -> server net1:8080" net1 net1 8080 allow
 run_case "after removal client net1 -> server net1:9090" net1 net1 9090 deny
 
 log "malformed SG annotation keeps the previous labels"
-kubectl -n "$NS" annotate pod "$SERVER" --overwrite 'security-groups.las.qiniu.com/net1=["bad/key"]' >/dev/null
-sleep 2
+bad_key="bad/key-$$"
+kubectl -n "$NS" annotate pod "$SERVER" --overwrite "security-groups.las.qiniu.com/net1=[\"$bad_key\"]" >/dev/null
+for attempt in $(seq 1 30); do
+  if kubectl -n "$CILIUM_NS" logs "$AGENT" -c cilium-agent --since=1m | grep -F "$bad_key" >/dev/null; then
+    pass "agent processed the malformed annotation"
+    break
+  fi
+  if [[ $attempt == 30 ]]; then fail "agent did not log the malformed annotation"; fi
+  sleep 1
+done
 labels_contain "$SERVER.7.net1" 'sg:las.qiniu.io/security-group-sg-server-net1=true' && pass "server net1 kept its previous SG label" || fail "server net1 lost its SG label"
 run_case "invalid annotation client net1 -> server net1:8080" net1 net1 8080 allow
+run_case "invalid annotation client net1 -> server net1:9090" net1 net1 9090 deny
+kubectl -n "$NS" annotate pod "$SERVER" --overwrite 'security-groups.las.qiniu.com/net1=["sg-server-net1","sg-server-extra"]' >/dev/null
+wait_cep_labels "$SERVER.7.net1" 'sg:las.qiniu.io/security-group-sg-server-extra=true' && pass "valid update after malformed annotation" || fail "SG recovery failed"
 kubectl -n "$NS" annotate pod "$SERVER" --overwrite 'security-groups.las.qiniu.com/net1=["sg-server-net1"]' >/dev/null
-wait_cep_labels "$SERVER.7.net1" 'sg:las.qiniu.io/security-group-sg-server-net1=true' && pass "server net1 restored" || fail "server net1 restore failed"
+wait_cep_labels_absent "$SERVER.7.net1" 'sg:las.qiniu.io/security-group-sg-server-extra=true' && pass "server net1 restored" || fail "server net1 restore failed"
 
 log "restarting the Cilium agent"
 old_agent=$(cilium_pod_on_node "$NODE")
@@ -433,6 +444,16 @@ run_case "legacy unbind leaves net1 policy intact" net1 net1 8080 allow
 kubectl -n "$NS" label pod "$CLIENT" 'las.qiniu.io/security-group-sg-legacy=true' >/dev/null
 wait_cep_labels "$CLIENT" 'sg:las.qiniu.io/security-group-sg-legacy=true' || fail "legacy SG was not rebound"
 run_case "rebound legacy peer can reach eth0:8080" eth0 eth0 8080 allow
+
+log "unbinding and rebinding the net1 peer after restart"
+kubectl -n "$NS" annotate pod "$CLIENT" --overwrite 'security-groups.las.qiniu.com/net1=[]' >/dev/null
+wait_cep_labels_absent "$CLIENT.7.net1" 'sg:las.qiniu.io/security-group-sg-client-net1=true' || fail "net1 SG was not removed"
+run_case "unbound peer cannot reach net1" net1 net1 8080 deny
+run_case "net1 unbind leaves legacy policy intact" eth0 eth0 8080 allow
+run_case "net1 unbind leaves net2 intact" net2 net2 8080 allow
+kubectl -n "$NS" annotate pod "$CLIENT" --overwrite 'security-groups.las.qiniu.com/net1=["sg-client-net1"]' >/dev/null
+wait_cep_labels "$CLIENT.7.net1" 'sg:las.qiniu.io/security-group-sg-client-net1=true' || fail "net1 SG was not rebound"
+run_case "rebound peer can reach net1" net1 net1 8080 allow
 
 reset_routes
 summary

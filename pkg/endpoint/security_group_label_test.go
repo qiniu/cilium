@@ -139,8 +139,15 @@ func TestMetadataResolverReconcilesSecurityGroups(t *testing.T) {
 
 		// The watcher unbinds b after the resolver captured b but before it applies it.
 		empty := pod(`[]`)
-		_, err = ep.metadataResolver(t.Context(), restored, true, nil, func(_, _, _ string) (*slim_corev1.Pod, *K8sMetadata, error) {
+		fetched, updated := make(chan struct{}), make(chan struct{})
+		go func() {
+			<-fetched
 			ep.UpdateSecurityGroupIdentityLabels(empty, labels.Labels{})
+			close(updated)
+		}()
+		_, err = ep.metadataResolver(t.Context(), restored, true, nil, func(_, _, _ string) (*slim_corev1.Pod, *K8sMetadata, error) {
+			close(fetched)
+			<-updated
 			return b, &K8sMetadata{}, nil
 		})
 		require.ErrorContains(t, err, "stale pod metadata")
@@ -155,6 +162,7 @@ func TestMetadataRetryKeepsNativeVPCIdentityLabels(t *testing.T) {
 	option.Config.EnableNativeVPC = true
 
 	ep := newMetadataResolverEndpoint(t, setupEndpointSuite(t))
+	ep.containerIfName = "net1"
 	ep.labels.OrchestrationIdentity.MergeLabels(labels.Labels{
 		labels.VNIKey:                      labels.NewLabel(labels.VNIKey, "7", labels.LabelSourceVNI),
 		labels.InterfaceKey:                labels.NewLabel(labels.InterfaceKey, "net1", labels.LabelSourceInterface),
@@ -175,6 +183,21 @@ func TestMetadataRetryKeepsNativeVPCIdentityLabels(t *testing.T) {
 	require.Equal(t, "net1", ep.labels.IdentityLabels()[labels.InterfaceKey].Value)
 	require.NotContains(t, ep.labels.IdentityLabels(), labels.SGKeyPrefix+"sg-a")
 	require.Contains(t, ep.labels.IdentityLabels(), labels.SGKeyPrefix+"sg-b")
+
+	refetch := func(raw string) {
+		t.Helper()
+		pod := &slim_corev1.Pod{ObjectMeta: slim_metav1.ObjectMeta{Annotations: map[string]string{nativevpc.SecurityGroupAnnotationKey("net1"): raw}}}
+		_, err := ep.metadataResolver(t.Context(), false, true, nil, func(_, _, _ string) (*slim_corev1.Pod, *K8sMetadata, error) {
+			return pod, &K8sMetadata{}, nil
+		})
+		require.NoError(t, err)
+	}
+	refetch(`["bad/key"]`)
+	require.Contains(t, ep.labels.IdentityLabels(), labels.SGKeyPrefix+"sg-b")
+	require.NotContains(t, ep.labels.IdentityLabels(), labels.IDNameInit)
+	refetch(`["sg-c"]`)
+	require.NotContains(t, ep.labels.IdentityLabels(), labels.SGKeyPrefix+"sg-b")
+	require.Contains(t, ep.labels.IdentityLabels(), labels.SGKeyPrefix+"sg-c")
 }
 
 func TestValidateNativeVPCIdentityLabels(t *testing.T) {
@@ -206,8 +229,14 @@ func TestRestoreLegacyCustomSecurityGroup(t *testing.T) {
 		pod := &slim_corev1.Pod{ObjectMeta: slim_metav1.ObjectMeta{Labels: map[string]string{key: "true"}}}
 
 		rev := ep.identityRevision
-		require.True(t, ep.SyncSecurityGroupLabelsFromPod(pod))
-		require.Greater(t, ep.identityRevision, rev)
+		changed := ep.SyncSecurityGroupLabelsFromPod(pod)
+		if secondary {
+			require.False(t, changed)
+			require.Equal(t, rev, ep.identityRevision)
+		} else {
+			require.True(t, changed)
+			require.Greater(t, ep.identityRevision, rev)
+		}
 		require.NotContains(t, ep.labels.Custom, key)
 		require.Equal(t, "web", ep.labels.Custom["app"].Value)
 		require.Equal(t, "keep", ep.labels.OrchestrationInfo["note"].Value)
@@ -224,6 +253,64 @@ func TestRestoreLegacyCustomSecurityGroup(t *testing.T) {
 		require.True(t, ep.SyncSecurityGroupLabelsFromPod(pod))
 		require.NotContains(t, ep.labels.IdentityLabels(), key)
 	}
+}
+
+func TestRestoreCleansNativeVPCOwnedCustomLabels(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+
+	op := labels.NewOpLabels()
+	for _, key := range []string{labels.VNIKey, labels.InterfaceKey, labels.SGKeyPrefix + "sg-a"} {
+		for _, set := range []labels.Labels{op.Custom, op.OrchestrationInfo, op.Disabled} {
+			set[key] = labels.NewLabel(key, "old", labels.LabelSourceK8s)
+		}
+	}
+	op.OrchestrationIdentity[labels.VNIKey] = labels.NewLabel(labels.VNIKey, "old", labels.LabelSourceK8s)
+	op.OrchestrationIdentity[labels.InterfaceKey] = labels.NewLabel(labels.InterfaceKey, "old", labels.LabelSourceK8s)
+	op.OrchestrationIdentity[labels.SGKeyPrefix+"sg-a"] = labels.NewLabel(labels.SGKeyPrefix+"sg-a", "true", labels.LabelSourceK8s)
+	op.Disabled[labels.VNIKey] = labels.NewLabel(labels.VNIKey, "old", labels.LabelSourceK8s)
+
+	ep := &Endpoint{}
+	ep.fromSerializedEndpoint(&serializableEndpoint{ContainerIfName: "net1", Labels: op})
+
+	require.Empty(t, ep.labels.Custom)
+	require.Empty(t, ep.labels.Disabled)
+	require.Empty(t, ep.labels.OrchestrationInfo)
+	require.Equal(t, interfaceIdentityLabels("net1"), ep.labels.AllLabels())
+	require.NotContains(t, ep.labels.OrchestrationIdentity, labels.VNIKey)
+	require.NotContains(t, ep.labels.OrchestrationIdentity, labels.SGKeyPrefix+"sg-a")
+	require.Equal(t, "net1", ep.labels.OrchestrationIdentity[labels.InterfaceKey].Value)
+}
+
+func TestNativeVPCPatchAndModeSwitch(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	option.Config.EnableNativeVPC = true
+	op := labels.NewOpLabels()
+	key := labels.SGKeyPrefix + "sg-a"
+	op.OrchestrationIdentity[key] = labels.NewLabel(key, "true", labels.LabelSourceSG)
+	op.OrchestrationInfo[labels.VNIKey] = labels.NewLabel(labels.VNIKey, "99", labels.LabelSourceK8s)
+	ep := &Endpoint{}
+	ep.logger.Store(hivetest.Logger(t))
+	ep.fromSerializedEndpoint(&serializableEndpoint{ContainerIfName: "net1", VNIID: 7, Labels: op})
+	want := ep.labels.AllLabels()
+	require.Equal(t, "7", want[labels.VNIKey].Value)
+	patch := &Endpoint{labels: labels.NewOpLabels()}
+	for _, k := range []string{key, labels.VNIKey, labels.InterfaceKey} {
+		patch.labels.Custom = labels.Map2Labels(map[string]string{k: "wrong"}, labels.LabelSourceK8s)
+		_, err := ep.ProcessChangeRequest(patch, false)
+		require.ErrorContains(t, err, "managed by Cilium")
+	}
+	patch.labels.Custom = nil
+	_, err := ep.ProcessChangeRequest(patch, false)
+	require.NoError(t, err)
+	require.Equal(t, want, ep.labels.IdentityLabels())
+	option.Config.EnableNativeVPC = false
+	downgraded := &Endpoint{}
+	downgraded.fromSerializedEndpoint(&serializableEndpoint{ContainerIfName: "net1", VNIID: 7, Labels: ep.labels})
+	require.Empty(t, downgraded.labels.AllLabels())
+	require.Zero(t, downgraded.VNIID)
 }
 
 func TestRestoreSecurityGroupLabelsRespectMode(t *testing.T) {

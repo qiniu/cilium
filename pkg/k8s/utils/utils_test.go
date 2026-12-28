@@ -18,6 +18,7 @@ import (
 	slim_corev1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/api/core/v1"
 	slim_metav1 "github.com/cilium/cilium/pkg/k8s/slim/k8s/apis/meta/v1"
 	"github.com/cilium/cilium/pkg/labels"
+	"github.com/cilium/cilium/pkg/option"
 )
 
 func TestServiceAndEndpoints(t *testing.T) {
@@ -425,6 +426,19 @@ func (fn *FakeNamespace) GetName() string {
 
 func (fn *FakeNamespace) GetLabels() map[string]string {
 	return fn.Labels
+}
+
+func TestNativeVPCPodVNIKey(t *testing.T) {
+	prev := option.Config.EnableNativeVPC
+	t.Cleanup(func() { option.Config.EnableNativeVPC = prev })
+	pod := map[string]string{labels.VNIKey: "99"}
+	for _, enabled := range []bool{true, false} {
+		option.Config.EnableNativeVPC = enabled
+		for _, got := range []map[string]string{SanitizePodLabels(pod, &FakeNamespace{}, "", ""), StripPodSpecialLabels(pod)} {
+			_, found := got[labels.VNIKey]
+			assert.Equal(t, !enabled, found)
+		}
+	}
 }
 
 func TestSanitizePodLabels(t *testing.T) {
