@@ -202,7 +202,6 @@ const (
 	etcdTimeout                       = "etcd client timeout exceeded"                                          // cf. https://github.com/cilium/cilium/issues/29714
 	endpointRestoreFailed             = "Unable to restore endpoint, ignoring"                                  // cf. https://github.com/cilium/cilium/issues/29716
 	cantFindIdentityInCache           = "unable to release identity: unable to find key in local cache"         // cf. https://github.com/cilium/cilium/issues/29732
-	keyAllocFailedFoundMaster         = "Found master key after proceeding with new allocation"                 // cf. https://github.com/cilium/cilium/issues/29738
 	cantRecreateMasterKey             = "unable to re-create missing master key"                                // cf. https://github.com/cilium/cilium/issues/29738
 	cantUpdateCRDIdentity             = "Unable update CRD identity information with a reference for this node" // cf. https://github.com/cilium/cilium/issues/29739
 	cantDeleteFromPolicyMap           = "cilium_call_policy: delete: key does not exist"                        // cf. https://github.com/cilium/cilium/issues/29754
@@ -258,7 +257,7 @@ var badLogMessages = map[string][]string{
 		failedToReleaseLock, errorCreatingInitialLeader, errorCreatingInitialLeaderGEK8s35},
 	logutils.WarningLogs: {cantEnableJIT, delMissingService, podCIDRUnavailable,
 		unableGetNode, objectHasBeenModified, etcdTimeout, endpointRestoreFailed,
-		cantFindIdentityInCache, keyAllocFailedFoundMaster, cantRecreateMasterKey,
+		cantFindIdentityInCache, cantRecreateMasterKey,
 		cantUpdateCRDIdentity, cantDeleteFromPolicyMap, failedToListCRDs, mutationDetector},
 }
 

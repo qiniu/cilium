@@ -528,8 +528,6 @@ type AllocatorKey interface {
 //     localkeys store
 //  4. error in case of failure
 func (a *Allocator) lockedAllocate(ctx context.Context, key AllocatorKey) (idpool.ID, bool, bool, error) {
-	var firstUse bool
-
 	kvstore.Trace(a.logger, "Allocating key in kvstore", fieldKey, key)
 
 	k := key.GetKey()
@@ -551,19 +549,8 @@ func (a *Allocator) lockedAllocate(ctx context.Context, key AllocatorKey) (idpoo
 	a.slaveKeysMutex.Lock()
 	defer a.slaveKeysMutex.Unlock()
 
-	// We shouldn't assume the fact the master key does not exist in the kvstore
-	// that localKeys does not have it. The KVStore might have lost all of its
-	// data but the local agent still holds a reference for the given master key.
-	if value == 0 {
-		value = a.localKeys.lookupKey(k)
-		if value != 0 {
-			// re-create master key
-			if err := a.backend.UpdateKeyIfLocked(ctx, value, key, true, lock); err != nil {
-				return 0, false, false, fmt.Errorf("unable to re-create missing master key '%s': %s while allocating ID: %w", key, value, err)
-			}
-		}
-	} else {
-		_, firstUse, err = a.localKeys.allocate(k, key, value)
+	reuse := func(value idpool.ID) (idpool.ID, bool, bool, error) {
+		_, firstUse, err := a.localKeys.allocate(k, key, value)
 		if err != nil {
 			return 0, false, false, fmt.Errorf("unable to reserve local key '%s': %w", k, err)
 		}
@@ -573,22 +560,27 @@ func (a *Allocator) lockedAllocate(ctx context.Context, key AllocatorKey) (idpoo
 		} else {
 			a.logger.Debug("Reusing existing local key", logfields.Key, k)
 		}
-	}
-
-	if value != 0 {
 		a.logger.Debug("Reusing existing global key", logfields.Key, k)
-
-		if err = a.backend.AcquireReference(ctx, value, key, lock); err != nil {
+		if err := a.backend.AcquireReference(ctx, value, key, lock); err != nil {
 			a.localKeys.release(k)
 			return 0, false, false, fmt.Errorf("unable to create secondary key '%s': %w", k, err)
 		}
-
-		// mark the key as verified in the local cache
 		if err := a.localKeys.verify(k); err != nil {
 			a.logger.Error("BUG: Unable to verify local key", logfields.Error, err)
 		}
-
 		return value, false, firstUse, nil
+	}
+
+	if value != 0 {
+		return reuse(value)
+	}
+	// The kvstore may have lost a master key that is still referenced locally.
+	if value = a.localKeys.lookupKey(k); value != 0 {
+		if err := a.backend.UpdateKeyIfLocked(ctx, value, key, true, lock); err != nil {
+			return 0, false, false, fmt.Errorf("unable to re-create missing master key '%s': %s while allocating ID: %w", key, value, err)
+		}
+		// lookupKey does not take a reference for this allocation.
+		return reuse(value)
 	}
 
 	a.logger.Debug("Allocating new master ID", logfields.Key, k)
@@ -617,16 +609,15 @@ func (a *Allocator) lockedAllocate(ctx context.Context, key AllocatorKey) (idpoo
 		return 0, false, false, fmt.Errorf("another writer has allocated key %s", k)
 	}
 
-	// Check that this key has not been allocated in the cluster during our
-	// operation here
-	value, err = a.GetNoCache(ctx, key)
+	// Bypass the allocator cache and check the lock before reusing a concurrent allocation.
+	value, err = a.backend.GetIfLocked(ctx, key, lock)
 	if err != nil {
 		releaseKeyAndID()
 		return 0, false, false, err
 	}
 	if value != 0 {
 		releaseKeyAndID()
-		return 0, false, false, fmt.Errorf("Found master key after proceeding with new allocation for %s", k)
+		return reuse(value)
 	}
 
 	// Assigned to 'key' from 'key2' since in case of an error, we don't replace
