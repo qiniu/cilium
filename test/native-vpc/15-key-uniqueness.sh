@@ -38,15 +38,21 @@ endpoint_map_rows() { cilium_exec cilium-dbg bpf endpoint list | grep -c "^$1:" 
 
 # control: endpoints known to the agent for this address
 control_ids() {
-  cilium_exec cilium-dbg endpoint list -o json | python3 -c "
-import json,sys
+  local want=$1 out ids
+  for _ in $(seq 1 10); do
+    out=$(cilium_exec cilium-dbg endpoint list -o json) || { sleep 1; continue; }
+    ids=$(WANT="$want" python3 -c '
+import json, os, sys
 ids=[]
 for e in json.load(sys.stdin):
-    st=e.get('status',{})
-    for a in (st.get('networking',{}) or {}).get('addressing',[]) or []:
-        if a.get('ipv4')=='$1': ids.append(e['id'])
-print(' '.join(str(i) for i in sorted(ids)))
-"
+    st=e.get("status", {})
+    for a in (st.get("networking", {}) or {}).get("addressing", []) or []:
+        if a.get("ipv4") == os.environ["WANT"]: ids.append(e["id"])
+print(" ".join(str(i) for i in sorted(ids)))
+' <<<"$out")
+    [[ -n "$ids" ]] && { echo "$ids"; return; }
+    sleep 1
+  done
 }
 
 # policy: identities in use for this address, one per VPC

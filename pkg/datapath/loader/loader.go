@@ -22,6 +22,7 @@ import (
 	"github.com/cilium/cilium/pkg/endpointstate"
 	"github.com/cilium/cilium/pkg/lock"
 	"github.com/cilium/cilium/pkg/maps/callsmap"
+	"github.com/cilium/cilium/pkg/maps/ctmap"
 	"github.com/cilium/cilium/pkg/node/manager"
 	"github.com/cilium/cilium/pkg/option"
 	"github.com/cilium/cilium/pkg/promise"
@@ -38,6 +39,7 @@ const (
 // loading, and reloading datapath programs.
 type loader struct {
 	logger *slog.Logger
+	ctMaps ctmap.CTMaps
 
 	// templateCache is the cache of pre-compiled datapaths. Only set after
 	// a call to Reinitialize.
@@ -62,6 +64,7 @@ type loader struct {
 type Params struct {
 	cell.In
 
+	CTMaps             ctmap.CTMaps
 	JobGroup           job.Group
 	Logger             *slog.Logger
 	Sysctl             sysctl.Sysctl
@@ -85,6 +88,7 @@ func newLoader(p Params) *loader {
 	registerRouteInitializer(p)
 	return &loader{
 		logger:             p.Logger,
+		ctMaps:             p.CTMaps,
 		templateCache:      newObjectCache(p.Logger, p.ConfigWriter, filepath.Join(option.Config.StateDir, defaults.TemplatesDir)),
 		sysctl:             p.Sysctl,
 		hostDpInitialized:  make(chan struct{}),

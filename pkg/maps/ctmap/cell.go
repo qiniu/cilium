@@ -12,6 +12,7 @@ import (
 	"github.com/cilium/cilium/pkg/bpf"
 	"github.com/cilium/cilium/pkg/maps/nat"
 	"github.com/cilium/cilium/pkg/metrics"
+	"github.com/cilium/cilium/pkg/nativevpc"
 	"github.com/cilium/cilium/pkg/option"
 )
 
@@ -40,7 +41,18 @@ func newCTMaps(lifecycle cell.Lifecycle, daemonConfig *option.DaemonConfig, regi
 
 	lifecycle.Append(cell.Hook{
 		OnStart: func(context cell.HookContext) error {
-			return ctMaps.init()
+			if err := ctMaps.init(); err != nil {
+				return err
+			}
+			if daemonConfig.EnableNativeVPC {
+				var err error
+				ctMaps.vni, err = openVNICTRegistry(bpf.TCGlobalsPath(), daemonConfig.IPv4Enabled(), daemonConfig.IPv6Enabled(), 1024, uint32(mapTypeIPv4TCPGlobal.maxEntries()), uint32(mapTypeIPv4AnyGlobal.maxEntries()))
+				if err != nil {
+					ctMaps.close()
+					return err
+				}
+			}
+			return nil
 		},
 		OnStop: func(context cell.HookContext) error {
 			return ctMaps.close()
@@ -55,9 +67,54 @@ type CTMaps interface {
 	// ActiveMaps returns a slice of global CT maps that are used, depending
 	// on whether IPv4 and/or IPv6 is configured.
 	ActiveMaps() []*Map
+	EnsureVNI(uint64, uint64) error
+	ReleaseVNI(uint64) error
+	VNIReplacements(uint64) (map[string]*bpf.Map, error)
+}
+
+func (r *ctMaps) ReleaseVNI(endpoint uint64) error {
+	if r.vni == nil {
+		return nil
+	}
+	return r.vni.release(endpoint)
+}
+
+func (r *ctMaps) VNIReplacements(v uint64) (map[string]*bpf.Map, error) {
+	if r.vni == nil || v == 0 {
+		return nil, nil
+	}
+	out := map[string]*bpf.Map{}
+	for _, key := range []struct {
+		name      string
+		tcp, ipv6 bool
+	}{
+		{MapNameTCP4Global, true, false}, {MapNameAny4Global, false, false},
+		{MapNameTCP6Global, true, true}, {MapNameAny6Global, false, true},
+	} {
+		if (key.ipv6 && r.v6TCPMap == nil) || (!key.ipv6 && r.v4TCPMap == nil) {
+			continue
+		}
+		m, err := r.vni.replacement(uint32(v), key.tcp, key.ipv6)
+		if err != nil {
+			return nil, err
+		}
+		out[key.name] = &m.Map
+	}
+	return out, nil
+}
+
+func (r *ctMaps) EnsureVNI(endpoint, v uint64) error {
+	if v == 0 {
+		return nil
+	}
+	if r.vni == nil || v > nativevpc.MaxVNI {
+		return fmt.Errorf("cannot provision CT for VNI %d", v)
+	}
+	return r.vni.acquire(endpoint, uint32(v))
 }
 
 type ctMaps struct {
+	vni      *vniCTRegistry
 	v4AnyMap *Map
 	v4TCPMap *Map
 	v6AnyMap *Map
@@ -81,6 +138,9 @@ func (r *ctMaps) init() error {
 }
 
 func (r *ctMaps) close() error {
+	if r.vni != nil {
+		r.vni.close()
+	}
 	for _, m := range r.ActiveMaps() {
 		if err := m.Close(); err != nil {
 			return fmt.Errorf("failed to close %s map: %w", m.Name(), err)

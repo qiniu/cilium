@@ -24,13 +24,26 @@ vni_map=$(kubectl -n "$CILIUM_NS" exec "$(cilium_pod)" -c cilium-agent -- \
   sh -c 'ls /sys/fs/bpf/tc/globals/cilium_ipcache_vni 2>/dev/null' 2>/dev/null)
 [[ -n "$vni_map" ]] && pass "cilium_ipcache_vni is pinned" || fail "cilium_ipcache_vni is missing"
 
-if command -v bpftool >/dev/null 2>&1; then
-  keysz=$(bpftool map show pinned /sys/fs/bpf/tc/globals/cilium_ipcache_vni 2>/dev/null | grep -oE 'key [0-9]+B' | grep -oE '[0-9]+')
+bpftool_map_show() {
+  local path=$1 node pod
+  node=$(kubectl get "$(cilium_pod)" -n "$CILIUM_NS" -o jsonpath='{.spec.nodeName}')
+  if command -v bpftool >/dev/null 2>&1 && [[ "$(stat -fc %T /sys/fs/bpf 2>/dev/null)" == bpf_fs ]]; then
+    bpftool map show pinned "$path" 2>/dev/null
+    return
+  fi
+  pod=$(cilium_pod_on_node "$node")
+  if command -v bpftool >/dev/null 2>&1 && [[ "$(stat -fc %T /sys/fs/bpf 2>/dev/null)" == bpf_fs ]]; then
+    bpftool map show pinned "$path" 2>/dev/null
+  else
+    kubectl exec -n "$CILIUM_NS" "$pod" -c cilium-agent -- bpftool map show pinned "$path" 2>/dev/null
+  fi
+}
+
+if command -v bpftool >/dev/null 2>&1 || kubectl exec -n "$CILIUM_NS" "$(cilium_pod)" -c cilium-agent -- command -v bpftool >/dev/null 2>&1; then
+  keysz=$(bpftool_map_show /sys/fs/bpf/tc/globals/cilium_ipcache_vni | grep -oE 'key [0-9]+B' | grep -oE '[0-9]+')
   assert_eq "28" "${keysz:-?}" "cilium_ipcache_vni key size (VNI + family + IP)"
 
-  # 16 bytes = the native-vpc fragment key (12 without the VPC scope). A wrong
-  # size here is what previously made the agent fail the alignment check.
-  fragsz=$(bpftool map show pinned /sys/fs/bpf/tc/globals/cilium_ipv4_frag_datagrams 2>/dev/null | grep -oE 'key [0-9]+B' | grep -oE '[0-9]+')
+  fragsz=$(bpftool_map_show /sys/fs/bpf/tc/globals/cilium_ipv4_frag_datagrams | grep -oE 'key [0-9]+B' | grep -oE '[0-9]+')
   assert_eq "16" "${fragsz:-?}" "cilium_ipv4_frag_datagrams key size (VNI scoped)"
 else
   warn "bpftool not available on the host, skipping map layout checks"
@@ -39,8 +52,10 @@ fi
 log "forwarding plane: each endpoint is loaded with its own VNI"
 for vpc in "${VPCS[@]}"; do
   vni=$(pod_vni "$vpc" server)
-  epid=$(cilium_exec cilium-dbg endpoint get "vni-ipv4:${vni}:${SERVER_IP}" -o jsonpath='{[0].id}')
-  loaded=$(kubectl -n "$CILIUM_NS" exec "$(cilium_pod)" -c cilium-agent -- \
+  node=$(kubectl -n "$vpc" get pod server -o jsonpath='{.spec.nodeName}')
+  agent=$(cilium_pod_on_node "$node")
+  epid=$(kubectl -n "$CILIUM_NS" exec "$agent" -c cilium-agent -- cilium-dbg endpoint get "vni-ipv4:${vni}:${SERVER_IP}" -o jsonpath='{[0].id}')
+  loaded=$(kubectl -n "$CILIUM_NS" exec "$agent" -c cilium-agent -- \
     sh -c "grep -o '\"VNIID\":[0-9]*' /var/run/cilium/state/${epid}/ep_config.json 2>/dev/null | head -1" 2>/dev/null)
   assert_eq "\"VNIID\":${vni}" "$loaded" "${vpc}: endpoint ${epid} carries the load-time VNI"
 done

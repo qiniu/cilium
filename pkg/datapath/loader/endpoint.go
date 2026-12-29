@@ -93,6 +93,13 @@ func (l *loader) ReloadDatapath(ctx context.Context, ep datapath.Endpoint, lnc *
 		return hash, err
 	}
 
+	// Provision all CT classes before any new tail call or TC attachment is reachable.
+	if vni := ep.GetVNIID(); vni != 0 {
+		if err := l.ctMaps.EnsureVNI(ep.GetID(), vni); err != nil {
+			return hash, fmt.Errorf("prepare endpoint %s CT maps: %w", ep.StringID(), err)
+		}
+	}
+
 	// Reload an lxc endpoint program.
 	stats.BpfLoadProg.Start()
 	err = reloadEndpoint(l.logger, l.db, l.devices, l.routeManager, ep, lnc, spec)
@@ -102,6 +109,10 @@ func (l *loader) ReloadDatapath(ctx context.Context, ep datapath.Endpoint, lnc *
 
 // Unload removes the datapath specific program aspects
 func (l *loader) Unload(ep datapath.Endpoint) {
+	if err := l.ctMaps.ReleaseVNI(ep.GetID()); err != nil {
+		l.logger.Warn("Failed to release endpoint VNI CT maps", logfields.Error, err, logfields.EndpointID, ep.StringID())
+	}
+
 	if ep.RequireEndpointRoute() {
 		if ip := ep.IPv4Address(); ip.IsValid() {
 			removeEndpointRoute(ep, l.routeManager)
@@ -187,7 +198,7 @@ func reloadEndpoint(logger *slog.Logger, db *statedb.DB,
 		CollectionOptions: ebpf.CollectionOptions{
 			Maps: ebpf.MapOptions{PinPath: bpf.TCGlobalsPath()},
 		},
-		Constants:  endpointConfiguration(ep, lnc),
+		Constants:       endpointConfiguration(ep, lnc),
 		MapRenames: endpointMapRenames(ep),
 	})
 	if err != nil {

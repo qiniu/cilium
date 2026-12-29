@@ -439,6 +439,15 @@ func (m *Map) FD() int {
 	return m.m.FD()
 }
 
+// NewMapFromFD wraps an already-open BPF map for collection map replacement.
+func NewMapFromFD(fd int, name string) (*Map, error) {
+	m, err := ebpf.NewMapFromFD(fd)
+	if err != nil {
+		return nil, err
+	}
+	return &Map{m: m, name: name}, nil
+}
+
 // Name returns the basename of this map.
 func (m *Map) Name() string {
 	return m.name
