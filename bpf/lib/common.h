@@ -387,6 +387,13 @@ enum ct_status {
 	CT_RELATED,
 } __packed;
 
+/* Only endpoint programs have a native-vpc scope. */
+#if defined(ENABLE_NATIVE_VPC) && defined(IS_BPF_LXC)
+# define ct_scope_vni() CONFIG(native_vpc_vni)
+#else
+# define ct_scope_vni() 0
+#endif
+
 struct ipv6_ct_tuple {
 	/* Address fields are reversed, i.e.,
 	 * these field names are correct for reply direction traffic.
@@ -400,6 +407,8 @@ struct ipv6_ct_tuple {
 	__be16		sport;
 	__u8		nexthdr;
 	__u8		flags;
+	__u16		__pad;
+	__u32		vni;
 } __packed;
 
 struct ipv4_ct_tuple {
@@ -415,6 +424,8 @@ struct ipv4_ct_tuple {
 	__be16		sport;
 	__u8		nexthdr;
 	__u8		flags;
+	__u16		__pad;
+	__u32		vni;
 } __packed;
 
 struct lb6_reverse_nat {

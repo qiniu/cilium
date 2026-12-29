@@ -927,6 +927,7 @@ func (e *Endpoint) deleteMaps() []error {
 // scrubIPsInConntrackTableLocked will run the CTMap garbagecollector with the endpoint IPs.
 func (e *Endpoint) scrubIPsInConntrackTableLocked() {
 	e.ctMapGC.Run(ctmap.GCFilter{
+		MatchVNI: uint32(e.VNIID),
 		MatchIPs: map[netip.Addr]struct{}{
 			e.IPv4: {},
 			e.IPv6: {},

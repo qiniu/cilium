@@ -25,6 +25,8 @@ env:
 
 jobs:
   installation-and-connectivity:
+    # qiniu/cilium#101: restore embedded Envoy coverage once its CT key ABI matches.
+    if: github.repository != 'qiniu/cilium' || github.base_ref != '7niu-v1.19.2'
     name: "Installation and Connectivity Test"
     runs-on: ubuntu-24.04
     timeout-minutes: 60

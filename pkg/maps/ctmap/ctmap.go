@@ -157,7 +157,8 @@ type GCFilter struct {
 	// removed
 	Time uint32
 
-	// MatchIPs is the list of IPs to remove from the conntrack table
+	// Endpoint cleanup must match both the network scope and address.
+	MatchVNI uint32
 	MatchIPs map[netip.Addr]struct{}
 
 	// EmitCTEntry is called, when non-nil, if filtering by ValidIPs and MatchIPs
@@ -167,7 +168,7 @@ type GCFilter struct {
 }
 
 // EmitCTEntryCBFunc is the type used for the EmitCTEntryCB callback in GCFilter
-type EmitCTEntryCBFunc func(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, nextHdr, flags uint8, entry *CtEntry)
+type EmitCTEntryCBFunc func(vni uint32, srcIP, dstIP netip.Addr, srcPort, dstPort uint16, nextHdr, flags uint8, entry *CtEntry)
 
 // TODO: GH-33557: Remove this hack once ctmap is migrated to a cell.
 type PurgeHook interface {
@@ -398,6 +399,7 @@ var _ tupleKeyAccessor = &tuple.TupleKey4{}
 var _ tupleKeyAccessor = &tuple.TupleKey6{}
 
 type tupleKeyAccessor interface {
+	GetVNI() uint32
 	GetDestAddr() netip.Addr
 	GetDestPort() uint16
 	GetSourceAddr() netip.Addr
@@ -424,7 +426,7 @@ func (m *Map) cleanup(filter GCFilter, natMap *nat.Map, stats *gcStats, next fun
 		// In CT entries, the source address of the conntrack entry (`SourceAddr`) is
 		// the destination of the packet received, therefore it's the packet's
 		// destination IP
-		action := filter.doFiltering(tupleKey.GetDestAddr(), tupleKey.GetSourceAddr(),
+		action := filter.doFiltering(tupleKey.GetVNI(), tupleKey.GetDestAddr(), tupleKey.GetSourceAddr(),
 			tupleKey.GetDestPort(), tupleKey.GetSourcePort(),
 			uint8(tupleKey.GetNextHeader()), tupleKey.GetFlags(), entry)
 
@@ -453,12 +455,12 @@ func (m *Map) cleanup(filter GCFilter, natMap *nat.Map, stats *gcStats, next fun
 	}
 }
 
-func (f GCFilter) doFiltering(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, nextHdr, flags uint8, entry *CtEntry) action {
+func (f GCFilter) doFiltering(vni uint32, srcIP, dstIP netip.Addr, srcPort, dstPort uint16, nextHdr, flags uint8, entry *CtEntry) action {
 	if f.RemoveExpired && entry.Lifetime < f.Time {
 		return deleteEntry
 	}
 
-	if f.MatchIPs != nil {
+	if f.MatchIPs != nil && f.MatchVNI == vni {
 		_, srcIPExists := f.MatchIPs[srcIP]
 		_, dstIPExists := f.MatchIPs[dstIP]
 		if srcIPExists || dstIPExists {
@@ -467,7 +469,7 @@ func (f GCFilter) doFiltering(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, 
 	}
 
 	if f.EmitCTEntryCB != nil {
-		f.EmitCTEntryCB(srcIP, dstIP, srcPort, dstPort, nextHdr, flags, entry)
+		f.EmitCTEntryCB(vni, srcIP, dstIP, srcPort, dstPort, nextHdr, flags, entry)
 	}
 
 	return noAction

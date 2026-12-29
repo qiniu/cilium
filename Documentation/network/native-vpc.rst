@@ -775,10 +775,8 @@ Known limits:
 * A VLAN attachment needs only its provider's ``ip_address`` for plain
   scope. An address that kube-ovn did not allocate, such as one from an
   unrelated macvlan plugin, cannot use this fallback.
-* The conntrack/NAT plane is unchanged: its key carries no VNI (see
-  `Conntrack and NAT plane`_), and an attachment's endpoint shares the
-  node-wide conntrack and NAT maps like any other endpoint. Cilium has no
-  per-endpoint connection limit.
+* Attachments share node-wide CT/NAT capacity but their keys include the
+  interface VNI (see `Conntrack and NAT plane`_). There is no per-VNI quota.
 * A pod named exactly ``<other-pod>.7.<ifname>`` collides with the
   CiliumEndpoint name an attachment would use. Whichever of the two created
   the object keeps it; the other keeps its endpoint and its policy but cannot
@@ -863,8 +861,7 @@ below:
 | policy                      | VNI-scoped through identities; CIDR/FQDN and   |
 |                             | the L7 proxy are boundaries                    |
 +-----------------------------+------------------------------------------------+
-| conntrack / NAT             | **not** VNI-scoped: known limitation, detected |
-|                             | and reported at runtime                        |
+| conntrack / NAT             | VNI in tuple keys; shared capacity             |
 +-----------------------------+------------------------------------------------+
 | service / load balancing    | not VNI-scoped: rejected at startup            |
 +-----------------------------+------------------------------------------------+
@@ -911,10 +908,8 @@ restarts converge).
 |    |                      | by test); boundaries: CIDR/FQDN prefixes and the  |
 |    |                      | host-namespace L7 proxy                           |
 +----+----------------------+---------------------------------------------------+
-| 5  | conntrack / NAT      | **incomplete by design** (the CT key has no VNI); |
-|    |                      | mitigated by scheduling; the precondition is      |
-|    |                      | exported as ``cilium_native_vpc_overlapping_ips``;|
-|    |                      | NAT is inert because its features are rejected    |
+| 5  | conntrack / NAT      | CT keys include the endpoint VNI; kube-ovn owns   |
+|    |                      | NAT in the supported configuration                |
 +----+----------------------+---------------------------------------------------+
 | 6  | service / LB         | rejected at startup (test-covered both ways) and  |
 |    |                      | the datapath skips service translation for VPC    |
@@ -1239,9 +1234,8 @@ without duplicating the decision table.
   the ClusterIP itself, so Hubble's service enrichment - which resolves
   *frontends* - annotates it with the service name, instead of showing a
   post-translation backend address;
-* the conntrack plane exports its precondition as
-  ``cilium_native_vpc_overlapping_ips`` (enabled by default), which is the
-  alertable signal for the one gap that cannot be closed in the key space;
+* ``cilium_native_vpc_overlapping_ips`` counts shared local addresses, not
+  conntrack collisions;
 * the fragment-key change adds a VNI to a map that tools may dump; the map
   layout is therefore selected from the *pinned map* rather than from the
   process configuration, so ``cilium-dbg`` (which does not share the agent's
@@ -1377,71 +1371,35 @@ Conntrack and NAT plane
 Scope: ``cilium_ct4/6_global``, the NAT maps and the datapath state derived
 from them.
 
-**This is the one plane where the (VNI, IP) pair cannot be expressed today.**
-The CT key is the bare 5-tuple (``struct ipv4_ct_tuple``: addresses, ports,
-protocol, direction flags); upstream only extends it with a *cluster* scope
-(``cilium_per_cluster_ct_*``, a statically sized map-of-maps for ClusterMesh),
-which does not generalize to hundreds of logical switches.
+``bpf_lxc`` uses the interface's load-time VNI in both directions. The
+Kube-OVN default network uses its actual tunnel key, often 1. Zero denotes
+an unscoped path such as a plain attachment, not a valid tunnel key.
+Reversing a tuple, creating related ICMP entries and deriving a CT key from
+SNAT preserve the scope. Endpoint cleanup matches both address and VNI.
+A scope change selects new keys after regeneration; old entries are not
+transferred to the new network and can remain until expiry.
 
-Failure mode
-~~~~~~~~~~~~
+Each enabled IP family retains one global TCP and one global non-TCP CT
+map. ClusterMesh still selects its per-cluster maps. No map is allocated
+per VNI. Capacity and LRU eviction are shared, so a busy VPC can evict
+another VPC's entries. Inspect nonzero scopes with ``cilium-dbg bpf ct list
+global`` (``vni=N``). Kube-OVN still performs NAT in the supported setup;
+the shared tuple layout does not enable Cilium Service LB or masquerading.
 
-Two local endpoints of different VPCs that share an IP can share a CT entry if
-they also talk to the same peer address, port and protocol with the same
-ephemeral source port. The shared entry carries the connection state, the peer
-identity and any proxy redirect, so:
+Upgrade and rollback
+~~~~~~~~~~~~~~~~~~~~
 
-* the second connection can be treated as established, and Cilium only
-  evaluates policy on the first packet of a connection - i.e. it can bypass the
-  policy of its own VPC;
-* reply packets can be attributed to the peer identity of the other VPC.
+The key ABI changes **even without native-vpc**. Two zero bytes and a
+host-order 32-bit VNI extend IPv4 keys from 14 to 20 bytes and IPv6 keys
+from 38 to 44 bytes. CT and NAT values are unchanged. Dynamic sizing can
+reduce the number of entries for the same memory budget.
 
-**Likelihood.** This is not a rare corner case in the deployments native-vpc
-targets. Mirrored VPCs typically have not only overlapping *pod* subnets but
-also the same service addresses, so two pods that share an IP frequently talk
-to the same destination IP and port; the only remaining degree of freedom is
-the ephemeral source port (roughly 28 000 values), which collides with
-noticeable probability after a few hundred connections. Treat co-scheduling of
-overlapping IPs as unsafe rather than unlikely.
-
-Scope: conntrack state is per node, so the collision requires the two endpoints
-to be **on the same node**.
-
-Mitigations available today
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-* **Scheduling.** Do not co-schedule pods with overlapping IPs from different
-  VPCs on the same node (pod anti-affinity, or a kube-ovn/scheduler policy that
-  keeps overlapping subnets on disjoint node sets). This removes the failure
-  mode entirely.
-* **Detection.** The agent detects the precondition - an IP used by more than
-  one local endpoint in different VNIs - and both logs it (with both endpoint
-  ids) and exports it as ``cilium_native_vpc_overlapping_ips``. Alert on
-  ``> 0``: a zero value means there is no CT ambiguity on that node.
-* The NAT maps are inert in the supported configuration: BPF masquerade,
-  kube-proxy replacement and socket LB are rejected at startup, and kube-ovn
-  performs SNAT itself.
-
-Bounded fix plan (follow-up)
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-The proper fix is per-VNI conntrack state. The hook already exists:
-``select_ct_map4()``/``select_ct_map6()`` in ``bpf_lxc.c`` choose the CT map at
-runtime and already perform a map-in-map lookup for the ClusterMesh case, and a
-missing map is already handled as a fail-closed drop
-(``DROP_CT_NO_MAP_FOUND``). A follow-up therefore needs:
-
-#. a ``HASH_OF_MAPS`` outer map keyed by VNI (the existing per-cluster maps are
-   an ``ARRAY_OF_MAPS`` with statically declared inner maps, which does not
-   scale to many logical switches);
-#. agent-side inner-map lifecycle (create on the first endpoint of a VNI,
-   remove when the last one goes away);
-#. CT garbage collection over the inner maps, reusing the per-cluster GC
-   machinery in ``pkg/maps/ctmap``;
-#. sizing: inner maps divide the CT budget per VNI.
-
-Adding a VNI field to ``struct ipv4_ct_tuple`` instead would touch the key
-layout shared by CT, NAT, DSR and service handling, and is not recommended.
+An incompatible pinned map is recreated, not migrated. Expect connection
+loss on both upgrade and downgrade. Drain workloads before changing ABI,
+keep agent, BPF objects and debug tools on the same version, and wait for
+all endpoint programs to regenerate before resuming traffic. Do not run
+old and new BPF programs against the same pins or manually flush shared maps.
+A restart with compatible map properties can reuse existing pins.
 
 Service and load-balancing plane
 --------------------------------
@@ -1548,8 +1506,7 @@ overwrites the entry. The non-first fragments of the other datagram are then
 classified with the wrong ports, which feeds the wrong ports into the policy
 and conntrack lookups.
 
-Two properties bound the exposure, and both mitigations of the conntrack plane
-apply unchanged:
+Two properties bound the exposure with the old fragment key:
 
 * the map is an LRU map holding only datagrams that are currently being
   reassembled, so the collision window is short - unlike a conntrack entry,
@@ -1777,10 +1734,8 @@ look for when reviewing a change.
 |           | VNI)                         |                                      |
 +-----------+------------------------------+--------------------------------------+
 
-Two gaps remain by design and are documented with their mitigations: conntrack
-state (the CT key cannot express the scope; mitigated by scheduling and the
-``cilium_native_vpc_overlapping_ips`` alert) and CIDR/FQDN identities plus the
-host-namespace L7 proxy.
+The limitations for CIDR/FQDN identities and the host-namespace L7 proxy
+still apply.
 
 Pre-production acceptance
 =========================
@@ -1807,9 +1762,9 @@ respectively, and then asserts each item below. The checks are:
    unchanged.
 #. **Repair.** Remove the annotation from a running pod: the endpoint keeps its
    VNI and an error is logged; restore it and confirm nothing changed.
-#. **Conntrack precondition.** Schedule two overlapping-IP pods on one node and
-   confirm ``cilium_native_vpc_overlapping_ips`` becomes non-zero; the
-   supported configuration keeps them on disjoint nodes.
+#. **Conntrack.** Run ``31-ct-scope.sh`` with both VPCs on one node. Verify
+   identical TCP and UDP tuples have separate IN and OUT entries with the
+   corresponding VNI and source identity.
 #. **Fragments.** Send a fragmented datagram between overlapping-IP pods in two
    VPCs simultaneously and confirm both are classified correctly.
 #. **Mode switch.** Disable native-vpc and restart: endpoints return to the

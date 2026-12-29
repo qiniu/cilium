@@ -294,9 +294,6 @@ var (
 
 	// NativeVPCOverlappingIPs is the number of IP addresses on this node that
 	// are used by more than one local endpoint in different native-vpc VNIs.
-	// It is the precondition for conntrack entry sharing between VPCs (the CT
-	// key is the bare 5-tuple), so it must be alerted on. See
-	// Documentation/network/native-vpc.rst.
 	NativeVPCOverlappingIPs = NoOpGauge
 
 	// EndpointRegenerationTimeStats is the total time taken to regenerate
@@ -746,7 +743,7 @@ func NewLegacyMetrics() *LegacyMetrics {
 			ConfigName: Namespace + "_native_vpc_overlapping_ips",
 			Namespace:  Namespace,
 			Name:       "native_vpc_overlapping_ips",
-			Help:       "Number of IP addresses used by more than one local endpoint in different native-vpc VNIs. Conntrack entries are keyed by the bare 5-tuple, so a non-zero value means connections of different VPCs can share CT state on this node",
+			Help:       "Number of IP addresses used by more than one local endpoint in different native-vpc VNIs.",
 		}),
 
 		EndpointRegenerationTimeStats: metric.NewHistogramVec(metric.HistogramOpts{

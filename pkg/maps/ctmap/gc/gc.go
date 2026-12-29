@@ -194,14 +194,18 @@ func (gc *GC) enableWithConfig(
 		triggeredBySignal := false
 		var gcPrev time.Time
 		var forceFullGCTTL time.Time
+		type endpointKey struct {
+			ip  netip.Addr
+			vni uint32
+		}
 		var cachedGCInterval time.Duration
 		for {
 			var (
 				maxDeleteRatio float64
 
-				// epsMap contains an IP -> EP mapping. It is used by EmitCTEntryCB to
+				// epsMap indexes endpoints by IP and VNI. It is used by EmitCTEntryCB to
 				// avoid doing gc.endpointsManager.LookupIP, which is more expensive.
-				epsMap = make(map[netip.Addr]*endpoint.Endpoint)
+				epsMap = make(map[endpointKey]*endpoint.Endpoint)
 
 				// gcStart and emitEntryCB are used to populate DNSZombieMapping fields
 				// on endpoints. These hold IPs that are deletable in the DNS caches,
@@ -220,12 +224,12 @@ func (gc *GC) enableWithConfig(
 				// alive during idle periods of upto ToFQDNsIdleConnectionGracePeriod.
 				aliveTime = gcStart.Add(option.Config.ToFQDNsIdleConnectionGracePeriod)
 
-				emitEntryCB = func(srcIP, dstIP netip.Addr, srcPort, dstPort uint16, nextHdr, flags uint8, entry *ctmap.CtEntry) {
+				emitEntryCB = func(vni uint32, srcIP, dstIP netip.Addr, srcPort, dstPort uint16, nextHdr, flags uint8, entry *ctmap.CtEntry) {
 					// FQDN related connections can only be outbound
 					if flags != ctmap.TUPLE_F_OUT {
 						return
 					}
-					if ep, exists := epsMap[srcIP]; exists {
+					if ep, exists := epsMap[endpointKey{srcIP, vni}]; exists {
 						ep.MarkDNSCTEntry(dstIP, aliveTime)
 					}
 				}
@@ -246,8 +250,9 @@ func (gc *GC) enableWithConfig(
 
 			eps := gc.endpointsManager.GetEndpoints()
 			for _, e := range eps {
-				epsMap[e.IPv4Address()] = e
-				epsMap[e.IPv6Address()] = e
+				vni := uint32(e.GetVNIID())
+				epsMap[endpointKey{e.IPv4Address(), vni}] = e
+				epsMap[endpointKey{e.IPv6Address(), vni}] = e
 			}
 
 			if len(eps) > 0 || initialScan {

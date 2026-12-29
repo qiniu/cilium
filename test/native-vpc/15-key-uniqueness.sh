@@ -105,6 +105,7 @@ done
 # --- after CNI DEL ---------------------------------------------------------
 
 VICTIM=vpc-b
+VICTIM_NODE=$(kubectl -n "$VICTIM" get pod client -o jsonpath='{.spec.nodeName}') || exit 1
 VICTIM_VNI=${VNI[$VICTIM]}
 
 make_victim_server() {
@@ -119,6 +120,7 @@ metadata:
     ovn.kubernetes.io/ip_address: "${SERVER_IP}"
     ovn.kubernetes.io/logical_switch: subnet-${VICTIM}
 spec:
+  nodeName: $VICTIM_NODE
   containers:
   - name: c
     image: docker.io/library/busybox:1.36

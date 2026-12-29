@@ -204,6 +204,8 @@ set_v4_rtuple(const struct ipv4_ct_tuple *otuple,
 	      const struct ipv4_nat_entry *ostate,
 	      struct ipv4_ct_tuple *rtuple)
 {
+	rtuple->__pad = 0;
+	rtuple->vni = otuple->vni;
 	rtuple->flags = TUPLE_F_IN;
 	rtuple->nexthdr = otuple->nexthdr;
 	rtuple->saddr = otuple->daddr;
@@ -316,7 +318,7 @@ snat_v4_nat_handle_mapping(struct __ctx_buff *ctx,
 	*state = __snat_lookup(map, tuple);
 
 	if (needs_ct) {
-		struct ipv4_ct_tuple tuple_snat;
+		struct ipv4_ct_tuple tuple_snat __align_stack_8;
 		int ret;
 
 		memcpy(&tuple_snat, tuple, sizeof(tuple_snat));
@@ -422,6 +424,7 @@ snat_v4_rev_nat_handle_mapping(struct __ctx_buff *ctx,
 		otuple.dport = tuple->sport;
 		otuple.nexthdr = tuple->nexthdr;
 		otuple.flags = TUPLE_F_OUT;
+		otuple.vni = tuple->vni;
 
 		lookup_result = __snat_lookup(map, &otuple);
 		if (!lookup_result) {
@@ -438,7 +441,7 @@ snat_v4_rev_nat_handle_mapping(struct __ctx_buff *ctx,
 	}
 
 	if (*state && (*state)->common.needs_ct) {
-		struct ipv4_ct_tuple tuple_revsnat;
+		struct ipv4_ct_tuple tuple_revsnat __align_stack_8;
 		int ret;
 
 		memcpy(&tuple_revsnat, tuple, sizeof(tuple_revsnat));
@@ -629,6 +632,8 @@ static __always_inline void snat_v4_init_tuple(const struct iphdr *ip4,
 	tuple->daddr = ip4->daddr;
 	tuple->saddr = ip4->saddr;
 	tuple->flags = dir;
+	tuple->__pad = 0;
+	tuple->vni = ct_scope_vni();
 }
 
 /* The function contains a core logic for deciding whether an egressing packet
@@ -846,6 +851,7 @@ snat_v4_nat_handle_icmp_error(struct __ctx_buff *ctx, __u64 off,
 	tuple.saddr = iphdr.daddr;
 	tuple.daddr = iphdr.saddr;
 	tuple.flags = NAT_DIR_EGRESS;
+	tuple.vni = ct_scope_vni();
 
 	icmpoff = inner_l3_off + ipv4_hdrlen(&iphdr);
 	switch (tuple.nexthdr) {
@@ -1073,6 +1079,7 @@ snat_v4_rev_nat_handle_icmp_error(struct __ctx_buff *ctx,
 	tuple.saddr = iphdr.daddr;
 	tuple.daddr = iphdr.saddr;
 	tuple.flags = NAT_DIR_INGRESS;
+	tuple.vni = ct_scope_vni();
 
 	icmpoff = (__u32)(inner_l3_off + ipv4_hdrlen(&iphdr));
 	switch (tuple.nexthdr) {
@@ -1156,7 +1163,7 @@ snat_v4_rev_nat(struct __ctx_buff *ctx, const struct ipv4_nat_target *target,
 		struct trace_ctx *trace, __s8 *ext_err __maybe_unused)
 {
 	struct ipv4_nat_entry *state = NULL;
-	struct ipv4_ct_tuple tuple = {};
+	struct ipv4_ct_tuple tuple __align_stack_8 = {};
 	void *data, *data_end;
 	struct iphdr *ip4;
 	fraginfo_t fraginfo;
@@ -1363,6 +1370,8 @@ set_v6_rtuple(const struct ipv6_ct_tuple *otuple,
 	      const struct ipv6_nat_entry *ostate,
 	      struct ipv6_ct_tuple *rtuple)
 {
+	rtuple->__pad = 0;
+	rtuple->vni = otuple->vni;
 	rtuple->flags = TUPLE_F_IN;
 	rtuple->nexthdr = otuple->nexthdr;
 	rtuple->saddr = otuple->daddr;
@@ -1586,6 +1595,7 @@ snat_v6_rev_nat_handle_mapping(struct __ctx_buff *ctx,
 		otuple.dport = tuple->sport;
 		otuple.nexthdr = tuple->nexthdr;
 		otuple.flags = TUPLE_F_OUT;
+		otuple.vni = tuple->vni;
 
 		lookup_result = snat_v6_lookup(&otuple);
 		if (!lookup_result) {
@@ -1602,7 +1612,7 @@ snat_v6_rev_nat_handle_mapping(struct __ctx_buff *ctx,
 	}
 
 	if (*state && (*state)->common.needs_ct) {
-		struct ipv6_ct_tuple tuple_revsnat;
+		struct ipv6_ct_tuple tuple_revsnat __align_stack_8;
 		int ret;
 
 		memcpy(&tuple_revsnat, tuple, sizeof(tuple_revsnat));
@@ -1736,6 +1746,8 @@ static __always_inline void snat_v6_init_tuple(const struct ipv6hdr *ip6,
 	ipv6_addr_copy(&tuple->daddr, (union v6addr *)&ip6->daddr);
 	ipv6_addr_copy(&tuple->saddr, (union v6addr *)&ip6->saddr);
 	tuple->flags = dir;
+	tuple->__pad = 0;
+	tuple->vni = ct_scope_vni();
 }
 
 static __always_inline int
@@ -1900,7 +1912,7 @@ snat_v6_nat_handle_icmp_error(struct __ctx_buff *ctx, __u64 off,
 			      struct ipv6_nat_entry **state)
 {
 	__u32 inner_l3_off = (__u32)(off + sizeof(struct icmp6hdr));
-	struct ipv6_ct_tuple tuple = {};
+	struct ipv6_ct_tuple tuple __align_stack_8 = {};
 	struct ipv6hdr ip6;
 	__u16 port_off;
 	__u32 icmpoff;
@@ -1922,6 +1934,7 @@ snat_v6_nat_handle_icmp_error(struct __ctx_buff *ctx, __u64 off,
 	ipv6_addr_copy(&tuple.saddr, (union v6addr *)&ip6.daddr);
 	ipv6_addr_copy(&tuple.daddr, (union v6addr *)&ip6.saddr);
 	tuple.flags = NAT_DIR_EGRESS;
+	tuple.vni = ct_scope_vni();
 
 	hdrlen = ipv6_hdrlen_offset(ctx, inner_l3_off, &tuple.nexthdr, NULL);
 	if (hdrlen < 0)
@@ -2115,7 +2128,7 @@ snat_v6_rev_nat_handle_icmp_pkt_toobig(struct __ctx_buff *ctx,
 				       __u32 inner_l3_off,
 				       struct ipv6_nat_entry **state)
 {
-	struct ipv6_ct_tuple tuple = {};
+	struct ipv6_ct_tuple tuple __align_stack_8 = {};
 	struct ipv6hdr iphdr;
 	__u16 port_off;
 	__u32 icmpoff;
@@ -2140,6 +2153,7 @@ snat_v6_rev_nat_handle_icmp_pkt_toobig(struct __ctx_buff *ctx,
 	ipv6_addr_copy(&tuple.saddr, (union v6addr *)&iphdr.daddr);
 	ipv6_addr_copy(&tuple.daddr, (union v6addr *)&iphdr.saddr);
 	tuple.flags = NAT_DIR_INGRESS;
+	tuple.vni = ct_scope_vni();
 
 	/* Force tuple to be on the stack, a fix for a odd compiler bug
 	 * where the above assignment would be optimized to be reads
@@ -2202,7 +2216,7 @@ snat_v6_rev_nat(struct __ctx_buff *ctx, const struct ipv6_nat_target *target,
 		struct trace_ctx *trace, __s8 *ext_err __maybe_unused)
 {
 	struct ipv6_nat_entry *state = NULL;
-	struct ipv6_ct_tuple tuple = {};
+	struct ipv6_ct_tuple tuple __align_stack_8 = {};
 	__u32 off, inner_l3_off;
 	void *data, *data_end;
 	struct ipv6hdr *ip6;
@@ -2331,6 +2345,8 @@ __snat_v6_has_v4_complete(struct ipv6_ct_tuple *tuple6,
 	tuple6->sport = tuple4->dport;
 	tuple6->dport = tuple4->sport;
 	tuple6->flags = NAT_DIR_INGRESS;
+	tuple6->__pad = 0;
+	tuple6->vni = tuple4->vni;
 	return snat_v6_lookup(tuple6);
 }
 

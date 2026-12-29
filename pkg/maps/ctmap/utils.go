@@ -19,6 +19,7 @@ func dsrCTKeyFromEgressNatKey(k nat.NatKey) bpf.MapKey {
 	natKey, ok := k.(*nat.NatKey4)
 	if ok { // ipv4
 		t := tuple.TupleKey4{
+			VNI:        natKey.VNI,
 			SourceAddr: natKey.DestAddr,
 			SourcePort: natKey.DestPort,
 			DestAddr:   natKey.SourceAddr,
@@ -37,6 +38,7 @@ func dsrCTKeyFromEgressNatKey(k nat.NatKey) bpf.MapKey {
 		natKey := k.(*nat.NatKey6)
 
 		t := tuple.TupleKey6{
+			VNI:        natKey.VNI,
 			SourceAddr: natKey.DestAddr,
 			SourcePort: natKey.DestPort,
 			DestAddr:   natKey.SourceAddr,
@@ -60,6 +62,7 @@ func egressCTKeyFromIngressNatKeyAndVal(k nat.NatKey, v nat.NatEntry) bpf.MapKey
 		natVal := v.(*nat.NatEntry4)
 
 		t := tuple.TupleKey4{
+			VNI:        natKey.VNI,
 			SourceAddr: natVal.Addr,
 			SourcePort: natVal.Port,
 			DestAddr:   natKey.SourceAddr,
@@ -79,6 +82,7 @@ func egressCTKeyFromIngressNatKeyAndVal(k nat.NatKey, v nat.NatEntry) bpf.MapKey
 		natVal := v.(*nat.NatEntry6)
 
 		t := tuple.TupleKey6{
+			VNI:        natKey.VNI,
 			SourceAddr: natVal.Addr,
 			SourcePort: natVal.Port,
 			DestAddr:   natKey.SourceAddr,
@@ -100,6 +104,7 @@ func egressCTKeyFromEgressNatKey(k nat.NatKey) bpf.MapKey {
 	natKey, ok := k.(*nat.NatKey4)
 	if ok { // ipv4
 		t := tuple.TupleKey4{
+			VNI:        natKey.VNI,
 			SourceAddr: natKey.SourceAddr,
 			SourcePort: natKey.SourcePort,
 			DestAddr:   natKey.DestAddr,
@@ -118,6 +123,7 @@ func egressCTKeyFromEgressNatKey(k nat.NatKey) bpf.MapKey {
 		natKey := k.(*nat.NatKey6)
 
 		t := tuple.TupleKey6{
+			VNI:        natKey.VNI,
 			SourceAddr: natKey.SourceAddr,
 			SourcePort: natKey.SourcePort,
 			DestAddr:   natKey.DestAddr,

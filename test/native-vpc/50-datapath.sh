@@ -24,17 +24,15 @@ vni_map=$(kubectl -n "$CILIUM_NS" exec "$(cilium_pod)" -c cilium-agent -- \
   sh -c 'ls /sys/fs/bpf/tc/globals/cilium_ipcache_vni 2>/dev/null' 2>/dev/null)
 [[ -n "$vni_map" ]] && pass "cilium_ipcache_vni is pinned" || fail "cilium_ipcache_vni is missing"
 
-if command -v bpftool >/dev/null 2>&1; then
-  keysz=$(bpftool map show pinned /sys/fs/bpf/tc/globals/cilium_ipcache_vni 2>/dev/null | grep -oE 'key [0-9]+B' | grep -oE '[0-9]+')
-  assert_eq "28" "${keysz:-?}" "cilium_ipcache_vni key size (VNI + family + IP)"
-
-  # 16 bytes = the native-vpc fragment key (12 without the VPC scope). A wrong
-  # size here is what previously made the agent fail the alignment check.
-  fragsz=$(bpftool map show pinned /sys/fs/bpf/tc/globals/cilium_ipv4_frag_datagrams 2>/dev/null | grep -oE 'key [0-9]+B' | grep -oE '[0-9]+')
-  assert_eq "16" "${fragsz:-?}" "cilium_ipv4_frag_datagrams key size (VNI scoped)"
-else
-  warn "bpftool not available on the host, skipping map layout checks"
-fi
+check_key_size() {
+  local size
+  size=$(cilium_exec bpftool -j map show pinned "/sys/fs/bpf/tc/globals/$1" | jq -r '.bytes_key')
+  assert_eq "$2" "$size" "$1 key size on fixture node"
+}
+check_key_size cilium_ipcache_vni 28
+check_key_size cilium_ipv4_frag_datagrams 16
+check_key_size cilium_ct4_global 20
+check_key_size cilium_ct_any4_global 20
 
 log "forwarding plane: each endpoint is loaded with its own VNI"
 for vpc in "${VPCS[@]}"; do

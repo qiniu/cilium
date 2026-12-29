@@ -54,6 +54,13 @@ summary() {
 }
 
 cilium_pod() {
+  # Node-local CT, policy and endpoint maps must be read on the fixture node.
+  local node
+  node=$(kubectl -n vpc-c get pod client --ignore-not-found -o jsonpath='{.spec.nodeName}' 2>/dev/null) || return 1
+  if [[ -n "$node" ]]; then
+    cilium_pod_on_node "$node"
+    return
+  fi
   kubectl -n "$CILIUM_NS" get pod -l k8s-app=cilium -o name 2>/dev/null | head -1
 }
 
