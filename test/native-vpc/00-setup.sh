@@ -50,6 +50,8 @@ for vpc in "${VPCS[@]}"; do
 done
 kubectl get subnet -o custom-columns=NAME:.metadata.name,VPC:.spec.vpc,CIDR:.spec.cidrBlock --no-headers | grep -E "subnet-vpc" | sed 's/^/    /'
 
+# Let the scheduler select the first server's node, then co-locate the CT fixture.
+node=$(kubectl -n vpc-a get pod server --ignore-not-found -o jsonpath='{.spec.nodeName}') || exit 1
 log "creating one client and one server pod per VPC, with identical IPs"
 for vpc in "${VPCS[@]}"; do
   # The server serves two ports so that a port-scoped policy can be observed:
@@ -67,6 +69,7 @@ metadata:
     ovn.kubernetes.io/ip_address: "${SERVER_IP}"
     ovn.kubernetes.io/logical_switch: subnet-${vpc}
 spec:
+  ${node:+nodeName: $node}
   containers:
   - name: c
     image: docker.io/library/busybox:1.36
@@ -78,7 +81,13 @@ spec:
       httpd -p ${PORT_ALLOWED} -h /www
       httpd -p ${PORT_DENIED} -h /www
       sleep infinity
----
+YAML
+  if [[ -z "$node" ]]; then
+    kubectl -n "$vpc" wait --for=condition=PodScheduled pod/server --timeout=120s || exit 1
+    node=$(kubectl -n "$vpc" get pod server -o jsonpath='{.spec.nodeName}') || exit 1
+    [[ -n "$node" ]] || exit 1
+  fi
+  kubectl apply -f - >/dev/null <<YAML
 apiVersion: v1
 kind: Pod
 metadata:
@@ -91,6 +100,7 @@ metadata:
     ovn.kubernetes.io/ip_address: "${CLIENT_IP}"
     ovn.kubernetes.io/logical_switch: subnet-${vpc}
 spec:
+  nodeName: $node
   containers:
   - name: c
     image: docker.io/library/busybox:1.36

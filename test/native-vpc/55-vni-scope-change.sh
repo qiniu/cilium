@@ -25,6 +25,8 @@ set -uo pipefail
 cd "$(dirname "$0")" && source ./lib.sh
 
 PROBE_NS=vpc-c
+PROBE_NODE=$(kubectl -n "$PROBE_NS" get pod client -o jsonpath='{.spec.nodeName}') || exit 1
+[[ -n "$PROBE_NODE" ]] || exit 1
 PROBE=vni-scope-probe
 PROBE_IP=10.99.0.31
 MOVE_VNI=4095   # a VNI no VPC in the fixture uses
@@ -64,8 +66,38 @@ wait_entries() {
   done
 }
 
+# CEP and ipcache can converge before bpf_lxc. Use a fresh port on every
+# attempt, including after restore, so earlier CT entries cannot satisfy it.
+check_probe_ct() {
+  local vni=$1 agent cep id identity ct flow entries
+  agent=$(cilium_pod_on_node "$PROBE_NODE") || return 1
+  for _ in {1..15}; do
+    cep=$(kubectl -n "$PROBE_NS" get cep "$PROBE" -o jsonpath='{.status.id}{" "}{.status.identity.id}') || return 1
+    read -r id identity <<<"$cep"
+    [[ $id =~ ^[1-9][0-9]*$ && $identity =~ ^[1-9][0-9]*$ ]] || return 1
+    [[ $id == "$probe_id" ]] || { warn "endpoint ID changed: $probe_id -> $id"; return 1; }
+    ((++probe_port))
+    printf 'ct\n' | kubectl -n "$PROBE_NS" exec -i "$PROBE" -- nc -u -w 1 -p "$probe_port" "$CLIENT_IP" 18109 || return 1
+    ct=$(cilium_exec_pod "$agent" cilium-dbg bpf ct list global) || return 1
+    flow="UDP OUT $PROBE_IP:$probe_port -> $CLIENT_IP:18109 "
+    entries=$(grep -F "$flow" <<<"$ct" || true)
+    if [[ $entries == *$'\n'* ]]; then
+      warn "duplicate OUT keys: $entries"
+      return 1
+    fi
+    if [[ $entries == "vni=$vni $flow"*" SourceSecurityID=$identity "* ]]; then
+      pass "endpoint ID in scope $vni (= $id)"
+      pass "one OUT key for $probe_port"
+      pass "probe CT uses VNI $vni and identity $identity"
+      return 0
+    fi
+  done
+  warn "expected vni=$vni $flow identity=$identity; last CT: ${entries:-missing}"
+  return 1
+}
+
 identity_labels_of() {
-  cilium_exec cilium-dbg endpoint list -o json | python3 -c "
+  cilium_exec_pod "$(cilium_pod_on_node "$PROBE_NODE")" cilium-dbg endpoint list -o json | python3 -c "
 import json,sys
 for e in json.load(sys.stdin):
     st=e.get('status',{})
@@ -87,7 +119,7 @@ metadata:
     ovn.kubernetes.io/logical_switch: $2
     ovn.kubernetes.io/ip_address: $PROBE_IP
 spec:
-  nodeName: $(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+  nodeName: $PROBE_NODE
   containers:
   - name: c
     image: busybox:1.36
@@ -130,6 +162,10 @@ info "pod ${PROBE_NS}/${PROBE} ip=${PROBE_IP} vni=${HOME_VNI}"
 assert_eq "$HOME_VNI" "$(entries_for "$PROBE_IP")" \
   "the address exists in exactly one VPC"
 
+probe_id=$(kubectl -n "$PROBE_NS" get cep "$PROBE" -o jsonpath='{.status.id}')
+probe_port=$((20000 + RANDOM % 10000))
+check_probe_ct "$HOME_VNI" || fail 'initial probe CT missing'
+
 log "kube-ovn moves the running pod to another scope"
 kubeovn_annotate "$PROBE_NS" "$PROBE" "ovn.kubernetes.io/tunnel_key=${MOVE_VNI}" >/dev/null
 wait_entries "$PROBE_IP" "$MOVE_VNI"
@@ -140,6 +176,8 @@ assert_contains "$(identity_labels_of "$PROBE_IP")" "vni:io-cilium-native-vpc-vn
 wait_cep_vni "$PROBE_NS" "$MOVE_VNI"
 assert_eq "$MOVE_VNI" "$(cep_vni "$PROBE_NS")" \
   "the CiliumEndpoint other nodes read names the new scope"
+
+check_probe_ct "$MOVE_VNI" || fail 'migrated probe CT missing'
 
 log "a missing or zero annotation never moves the endpoint"
 kubeovn_annotate "$PROBE_NS" "$PROBE" "ovn.kubernetes.io/tunnel_key=0" >/dev/null
@@ -158,7 +196,8 @@ assert_eq "$HOME_VNI" "$(entries_for "$PROBE_IP")" \
   "after restore the address is only in the scope the annotation names"
 assert_contains "$(identity_labels_of "$PROBE_IP")" "vni:io-cilium-native-vpc-vni=${HOME_VNI}" \
   "restore replaced the identity label"
-moved=$(kubectl -n "$CILIUM_NS" logs "$(cilium_pod)" -c cilium-agent 2>/dev/null \
+check_probe_ct "$HOME_VNI" || fail 'restored probe CT missing'
+moved=$(kubectl -n "$CILIUM_NS" logs "$(cilium_pod_on_node "$PROBE_NODE")" -c cilium-agent 2>/dev/null \
   | grep -c "Native-vpc VNI changed before the endpoint is exposed")
 if [[ "${moved:-0}" -gt 0 ]]; then
   pass "restore reports the scope change (${moved} log lines)"

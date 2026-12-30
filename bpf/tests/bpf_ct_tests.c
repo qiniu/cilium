@@ -6,6 +6,7 @@
 #include "common.h"
 
 #define ENABLE_IPV4
+#define ENABLE_IPV6
 #define ENABLE_NODEPORT
 #include <bpf/config/node.h>
 
@@ -142,6 +143,31 @@ int test_ct4_rst1_check(__maybe_unused struct __ctx_buff *ctx)
 		assert(entry);
 		assert(entry->tx_flags_seen == tcp_flags_to_u8(TCP_FLAG_SYN));
 
+		/* The same flow must coexist in two scopes, including its ICMP state. */
+		tuple.vni = 1;
+		ct_state_new.src_sec_id = 101;
+		assert(ct_create4(get_ct_map4(&tuple), &cilium_ct_any4_global, &tuple,
+				  ctx, CT_EGRESS, &ct_state_new, NULL) == 0);
+		tuple.vni = 151;
+		assert(!map_lookup_elem(get_ct_map4(&tuple), &tuple));
+		ct_state_new.src_sec_id = 202;
+		assert(ct_create4(get_ct_map4(&tuple), &cilium_ct_any4_global, &tuple,
+				  ctx, CT_EGRESS, &ct_state_new, NULL) == 0);
+		entry = map_lookup_elem(get_ct_map4(&tuple), &tuple);
+		assert(entry && entry->src_sec_id == 202);
+		tuple.vni = 1;
+		entry = map_lookup_elem(get_ct_map4(&tuple), &tuple);
+		assert(entry && entry->src_sec_id == 101);
+		tuple.nexthdr = IPPROTO_ICMP;
+		tuple.sport = 0;
+		tuple.dport = 0;
+		tuple.flags |= TUPLE_F_RELATED;
+		entry = map_lookup_elem(get_ct_map4(&tuple), &tuple);
+		assert(entry && entry->src_sec_id == 101);
+		tuple.vni = 151;
+		entry = map_lookup_elem(get_ct_map4(&tuple), &tuple);
+		assert(entry && entry->src_sec_id == 202);
+
 		if (data + pkt_size > data_end)
 			test_fatal("packet shrank");
 
@@ -207,8 +233,59 @@ int test_ct4_rst1_check(__maybe_unused struct __ctx_buff *ctx)
 		if (expires > 10)
 			test_fatal("Expiration is %ds even if RST flag was set", expires);
 
+		/* The RST in plain scope must not close either VNI's connection. */
+		tuple.vni = 1;
+		entry = map_lookup_elem(get_ct_map4(&tuple), &tuple);
+		assert(entry && entry->src_sec_id == 101 && !entry->rx_flags_seen);
+		tuple.vni = 151;
+		entry = map_lookup_elem(get_ct_map4(&tuple), &tuple);
+		assert(entry && entry->src_sec_id == 202 && !entry->rx_flags_seen);
+
 	});
 
+	test_finish();
+}
+
+CHECK("tc", "ct6_vni")
+int test_ct6_vni(struct __ctx_buff *ctx)
+{
+	struct ipv6_ct_tuple tuple __align_stack_8 = {
+		.nexthdr = IPPROTO_UDP,
+		.sport = bpf_htons(12345),
+		.dport = bpf_htons(53),
+	};
+	struct ct_state state = { .src_sec_id = 101 };
+	struct ct_entry *entry;
+
+	test_init();
+	TEST("ct6_vni_related", {
+		tuple.saddr.p4 = bpf_htonl(1);
+		tuple.daddr.p4 = bpf_htonl(2);
+		tuple.vni = 1;
+		assert(ct_create6(get_ct_map6(&tuple), &cilium_ct_any6_global, &tuple,
+				  ctx, CT_EGRESS, &state, NULL) == 0);
+		tuple.vni = 0xffffff;
+		assert(!map_lookup_elem(get_ct_map6(&tuple), &tuple));
+		state.src_sec_id = 202;
+		assert(ct_create6(get_ct_map6(&tuple), &cilium_ct_any6_global, &tuple,
+				  ctx, CT_EGRESS, &state, NULL) == 0);
+		ipv6_ct_tuple_reverse(&tuple);
+		assert(tuple.vni == 0xffffff);
+		ipv6_ct_tuple_reverse(&tuple);
+		entry = map_lookup_elem(get_ct_map6(&tuple), &tuple);
+		assert(entry && entry->src_sec_id == 202);
+		tuple.nexthdr = IPPROTO_ICMPV6;
+		tuple.sport = 0;
+		tuple.dport = 0;
+		tuple.flags |= TUPLE_F_RELATED;
+		entry = map_lookup_elem(get_ct_map6(&tuple), &tuple);
+		assert(entry && entry->src_sec_id == 202);
+		tuple.vni = 1;
+		entry = map_lookup_elem(get_ct_map6(&tuple), &tuple);
+		assert(entry && entry->src_sec_id == 101);
+		tuple.vni = 0;
+		assert(!map_lookup_elem(get_ct_map6(&tuple), &tuple));
+	});
 	test_finish();
 }
 

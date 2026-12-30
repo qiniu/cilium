@@ -874,6 +874,8 @@ static __always_inline int
 lb6_extract_tuple(struct __ctx_buff *ctx, struct ipv6hdr *ip6, fraginfo_t fraginfo,
 		  int l4_off, struct ipv6_ct_tuple *tuple)
 {
+	tuple->__pad = 0;
+	tuple->vni = ct_scope_vni();
 	ipv6_addr_copy(&tuple->daddr, (union v6addr *)&ip6->daddr);
 	ipv6_addr_copy(&tuple->saddr, (union v6addr *)&ip6->saddr);
 
@@ -1616,6 +1618,8 @@ static __always_inline int
 lb4_extract_tuple(struct __ctx_buff *ctx, struct iphdr *ip4, fraginfo_t fraginfo,
 		  int l4_off, struct ipv4_ct_tuple *tuple)
 {
+	tuple->__pad = 0;
+	tuple->vni = ct_scope_vni();
 	tuple->nexthdr = ip4->protocol;
 	tuple->daddr = ip4->daddr;
 	tuple->saddr = ip4->saddr;

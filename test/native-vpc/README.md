@@ -23,10 +23,11 @@ another VPC's traffic.
 | Script                | What it does                                                                 |
 |-----------------------|------------------------------------------------------------------------------|
 | `00-setup.sh`         | creates the VPCs, the overlapping subnets, the namespaces and the six pods    |
-| `10-verify-vni.sh`    | asserts the control/cache/forwarding/conntrack state is scoped per VNI        |
+| `10-verify-vni.sh`    | checks identity, ipcache, endpoint lookup and the overlap gauge        |
 | `15-key-uniqueness.sh` | after CNI ADD each pod owns exactly one resource per plane under its own (VNI, IP); after CNI DEL only its own are gone, including a DEL that happens while the agent is down; the host stack and the operator commands hold to the same rule |
 | `20-policies.sh`      | applies the three policy scenarios                                            |
 | `30-connectivity.sh`  | runs the connectivity matrix and the cross-VPC leak checks                    |
+| `31-ct-scope.sh`      | identical TCP/UDP tuples, replies, source identities and ICMP errors per VNI |
 | `32-cross-subnet.sh`  | qbox/las#4978: pods in two subnets of one VPC share its VNI, and a shared security group allows them across the subnets |
 | `35-policymap.sh`     | the identity-keyed policy map of each server, as the datapath sees it          |
 | `40-observability.sh` | asserts Hubble attributes every flow to the right VPC                         |
@@ -56,9 +57,15 @@ another VPC's traffic.
   three identities are distinct — this is what makes policy VPC-aware;
 - the ipcache holds three separate entries `10.99.0.12/32@vni:{5,7,9}`;
 - each endpoint is resolvable by its `vni-ipv4:<vni>:<ip>` identifier;
-- `cilium_native_vpc_overlapping_ips` reports the two shared addresses. This is
-  the conntrack-plane precondition: the CT key has no VPC scope, so co-locating
-  overlapping IPs on one node is only safe while this metric is watched.
+- `cilium_native_vpc_overlapping_ips` reports the two shared addresses.
+
+**31-ct-scope.sh** requires vpc-b and vpc-c clients and servers on the same node.
+After `20-policies.sh`, use the same source port in both VPCs (`CT_SOURCE_PORT`
+to override). Verify HTTP responses, ICMP related keys, and UDP replies to a
+server whose ingress policy only permits TCP. Check both CT directions and
+source identities in the node's shared maps. On TCP/9090, first connect in
+vpc-c, then reuse the same tuple in vpc-b. Require a policy drop for the SYN
+and no ingress CT entry in vpc-b while vpc-c's ingress entry remains.
 
 **30-connectivity.sh** (8 checks)
 - the six matrix cells behave exactly as the per-VPC policy says;
@@ -123,7 +130,7 @@ to the review in `Documentation/network/native-vpc.rst`.
 | 4 policy     | the policy map is keyed by identity, not address | `35-policymap.sh`                |
 | 4 policy     | the allowed peer carries the same VNI            | `35-policymap.sh`                |
 | 4 policy     | the port scope is visible in the policy map      | `35-policymap.sh`                |
-| 5 conntrack  | the overlap precondition is observable           | `10-verify-vni.sh`               |
+| 5 conntrack  | overlapping tuples and replies stay scoped       | `31-ct-scope.sh`                 |
 | 6 service    | no service translation for VPC endpoints         | `60-service.sh`                  |
 | 6 service    | services still work (kube-ovn resolves them)     | `60-service.sh`                  |
 | 7 fragments  | the fragment key is VPC scoped                   | `50-datapath.sh` (key size)      |
@@ -146,9 +153,10 @@ operator-managed identities, tunnel routing), the rejection of an API-supplied
 VNI that disagrees with the annotation, and the C/Go alignment of both datapath
 variants.
 
-Known gap, by design: conntrack state has no VPC scope. The suite therefore
-asserts the *precondition metric* rather than the absence of collisions; keep
-overlapping IPs of different VPCs on disjoint nodes.
+The overlap gauge counts shared IPs. It does not prove isolation. The CT test
+requires one node, checks both identities and observes ICMP port unreachable
+delivery as related traffic. The migration test checks new UDP OUT keys before
+and after a scope change and after agent restore.
 
 ## Reading the evidence per layer
 
@@ -165,7 +173,7 @@ layers by eye rather than trusting a boolean:
 | forwarding (maps)          | `bpftool map show pinned .../cilium_ipcache_vni`   | lpm_trie, key 28B; fragment map key 16B            |
 | forwarding (per endpoint)  | `/var/run/cilium/state/<id>/ep_config.json`        | `"VNIID":<n>`                                      |
 | policy                     | `cilium-dbg bpf policy get <endpoint>`             | identity-keyed allow entries, port scope, counters |
-| conntrack (limitation)     | `cilium-dbg metrics list \| grep native_vpc`        | the overlap precondition                            |
+| conntrack                  | `cilium-dbg bpf ct list global`                     | VNI and source identity in each direction            |
 | observability              | `hubble observe -o json`                           | `vni_id` on both endpoints, verdicts per VPC        |
 | observability (filter)     | `hubble observe --label vni:io-cilium-...=<n>`     | only that VPC's flows                              |
 
@@ -176,7 +184,6 @@ documented rather than ignored:
 
 | Message                                                    | Why it is expected                                                        |
 |------------------------------------------------------------|---------------------------------------------------------------------------|
-| `local endpoints of different VPCs share an IP` (warn)      | emitted on purpose: the fixture co-locates overlapping addresses, which is the conntrack-plane precondition. The script *requires* it to appear |
 | `Couldn't find state, ignoring endpoint` for `<id>_next`    | upstream: leftover regeneration directories are skipped on restore        |
 | `UNSUPPORTED_L2/L3_PROTOCOL` drops                          | the cluster runs with `enable-ipv6=false` while the pods still emit IPv6 link-local traffic |
 | `STALE_OR_UNROUTABLE_IP` (a few packets)                    | stragglers from pods that were deleted during the run                     |

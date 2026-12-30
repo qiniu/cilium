@@ -19,6 +19,8 @@ import (
 // compared to the original direction traffic.
 type TupleKey6 tupleKey[types.IPv6]
 
+func (t *TupleKey6) GetVNI() uint32 { return t.VNI }
+
 func (t *TupleKey6) GetDestAddr() netip.Addr {
 	return t.DestAddr.Addr()
 }
@@ -124,7 +126,7 @@ func (k *TupleKey6Global) GetFlags() uint8 {
 
 // String returns the tuple's string representation, doh.
 func (k *TupleKey6Global) String() string {
-	return fmt.Sprintf("[%s]:%d --> [%s]:%d, %d, %d", k.SourceAddr, k.SourcePort, k.DestAddr, k.DestPort, k.NextHeader, k.Flags)
+	return fmt.Sprintf("%s[%s]:%d --> [%s]:%d, %d, %d", scopePrefix(k.VNI), k.SourceAddr, k.SourcePort, k.DestAddr, k.DestPort, k.NextHeader, k.Flags)
 }
 
 // ToNetwork converts ports to network byte order.
@@ -167,6 +169,7 @@ func (k TupleKey6Global) Dump(sb *strings.Builder, reverse bool) bool {
 		addrDest = k.DestAddr.String()
 	}
 
+	sb.WriteString(scopePrefix(k.VNI))
 	if k.Flags&TUPLE_F_IN != 0 {
 		sb.WriteString(fmt.Sprintf("%s IN [%s]:%d -> [%s]:%d ",
 			k.NextHeader.String(), addrSource, k.SourcePort,

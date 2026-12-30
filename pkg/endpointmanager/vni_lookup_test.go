@@ -137,10 +137,7 @@ func TestUpdateReferencesVNIReplacement(t *testing.T) {
 	mgr.WaitEndpointRemoved(ep)
 }
 
-// TestOverlappingIPsMetric pins the conntrack-plane guard: the number of IPs
-// used by more than one local endpoint in different VNIs must be observable,
-// because that is exactly the precondition for two VPCs sharing a conntrack
-// entry (the CT key is the bare 5-tuple, with no VNI).
+// Count shared addresses, not the number of endpoints using each address.
 func TestOverlappingIPsMetric(t *testing.T) {
 	prev := option.Config.EnableNativeVPC
 	option.Config.EnableNativeVPC = true

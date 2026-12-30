@@ -24,12 +24,16 @@ type tupleKey[AddrT ipFamily] struct {
 	SourcePort uint16          `align:"sport"`
 	NextHeader u8proto.U8proto `align:"nexthdr"`
 	Flags      uint8           `align:"flags"`
+	Pad        uint16          `align:"__pad" json:"-"`
+	VNI        uint32          `align:"vni"`
 }
 
 // TupleKey4 represents the key for IPv4 entries in the BPF conntrack map.
 // Address field names are correct for return traffic, i.e., they are reversed
 // compared to the original direction traffic.
 type TupleKey4 tupleKey[types.IPv4]
+
+func (t *TupleKey4) GetVNI() uint32 { return t.VNI }
 
 func (t *TupleKey4) GetDestAddr() netip.Addr {
 	return t.DestAddr.Addr()
@@ -135,9 +139,15 @@ func (k *TupleKey4Global) GetFlags() uint8 {
 	return k.Flags
 }
 
-// String returns the tuple's string representation, doh.
+func scopePrefix(vni uint32) string {
+	if vni == 0 {
+		return ""
+	}
+	return fmt.Sprintf("vni=%d ", vni)
+}
+
 func (k *TupleKey4Global) String() string {
-	return fmt.Sprintf("%s:%d --> %s:%d, %d, %d", k.SourceAddr, k.SourcePort, k.DestAddr, k.DestPort, k.NextHeader, k.Flags)
+	return fmt.Sprintf("%s%s:%d --> %s:%d, %d, %d", scopePrefix(k.VNI), k.SourceAddr, k.SourcePort, k.DestAddr, k.DestPort, k.NextHeader, k.Flags)
 }
 
 // ToNetwork converts ports to network byte order.
@@ -180,6 +190,7 @@ func (k TupleKey4Global) Dump(sb *strings.Builder, reverse bool) bool {
 		addrDest = k.DestAddr.String()
 	}
 
+	sb.WriteString(scopePrefix(k.VNI))
 	if k.Flags&TUPLE_F_IN != 0 {
 		sb.WriteString(fmt.Sprintf("%s IN %s:%d -> %s:%d ",
 			k.NextHeader.String(), addrSource, k.SourcePort,

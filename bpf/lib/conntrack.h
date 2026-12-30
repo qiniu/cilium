@@ -69,9 +69,10 @@ static __always_inline bool ct_state_is_from_l7lb(const struct ct_state *ct_stat
 #endif
 }
 
+/* ipv6_addr_copy accesses ct_state.nat_addr with 64-bit loads/stores. */
 struct ct_buffer4 {
 	struct ipv4_ct_tuple tuple;
-	struct ct_state ct_state;
+	struct ct_state ct_state __aligned(8);
 	__u32 monitor;
 	int ret;
 	int l4_off;
@@ -79,7 +80,7 @@ struct ct_buffer4 {
 
 struct ct_buffer6 {
 	struct ipv6_ct_tuple tuple;
-	struct ct_state ct_state;
+	struct ct_state ct_state __aligned(8);
 	__u32 monitor;
 	int ret;
 	int l4_off;
@@ -508,6 +509,8 @@ ipv6_extract_tuple(struct __ctx_buff *ctx, struct ipv6_ct_tuple *tuple)
 	if (!revalidate_data(ctx, &data, &data_end, &ip6))
 		return DROP_INVALID;
 
+	tuple->__pad = 0;
+	tuple->vni = ct_scope_vni();
 	tuple->nexthdr = ip6->nexthdr;
 	ipv6_addr_copy(&tuple->daddr, (union v6addr *)&ip6->daddr);
 	ipv6_addr_copy(&tuple->saddr, (union v6addr *)&ip6->saddr);
@@ -772,6 +775,8 @@ ipv4_extract_tuple(struct __ctx_buff *ctx, struct ipv4_ct_tuple *tuple)
 
 	fraginfo = ipfrag_encode_ipv4(ip4);
 
+	tuple->__pad = 0;
+	tuple->vni = ct_scope_vni();
 	tuple->nexthdr = ip4->protocol;
 
 	if (unlikely(tuple->nexthdr != IPPROTO_TCP &&
@@ -1098,6 +1103,7 @@ static __always_inline int ct_create6(const void *map_main, const void *map_rela
 			.sport = 0,
 			.dport = 0,
 			.flags = tuple->flags | TUPLE_F_RELATED,
+			.vni = tuple->vni,
 		};
 
 		ipv6_addr_copy(&icmp_tuple.daddr, &tuple->daddr);
@@ -1156,6 +1162,7 @@ static __always_inline int ct_create4(const void *map_main,
 			.sport = 0,
 			.dport = 0,
 			.flags = tuple->flags | TUPLE_F_RELATED,
+			.vni = tuple->vni,
 		};
 
 		err = map_update_elem(map_related, &icmp_tuple, &entry, 0);

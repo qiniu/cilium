@@ -169,10 +169,6 @@ func (k *CtKey4Global) GetFlags() uint8 {
 	return k.Flags
 }
 
-func (k *CtKey4Global) String() string {
-	return fmt.Sprintf("%s:%d --> %s:%d, %d, %d", k.SourceAddr, k.SourcePort, k.DestAddr, k.DestPort, k.NextHeader, k.Flags)
-}
-
 func (k *CtKey4Global) New() bpf.MapKey { return &CtKey4Global{} }
 
 // Dump writes the contents of key to sb and returns true if the value for next
@@ -182,6 +178,9 @@ func (k *CtKey4Global) Dump(sb *strings.Builder, reverse bool) bool {
 
 	if k.NextHeader == 0 {
 		return false
+	}
+	if k.VNI != 0 {
+		fmt.Fprintf(sb, "vni=%d ", k.VNI)
 	}
 
 	// Addresses swapped, see issue #5848
@@ -255,10 +254,6 @@ func (k *CtKey6Global) GetFlags() uint8 {
 	return k.Flags
 }
 
-func (k *CtKey6Global) String() string {
-	return fmt.Sprintf("[%s]:%d --> [%s]:%d, %d, %d", k.SourceAddr, k.SourcePort, k.DestAddr, k.DestPort, k.NextHeader, k.Flags)
-}
-
 func (k *CtKey6Global) New() bpf.MapKey { return &CtKey6Global{} }
 
 // Dump writes the contents of key to sb and returns true if the value for next
@@ -268,6 +263,9 @@ func (k *CtKey6Global) Dump(sb *strings.Builder, reverse bool) bool {
 
 	if k.NextHeader == 0 {
 		return false
+	}
+	if k.VNI != 0 {
+		fmt.Fprintf(sb, "vni=%d ", k.VNI)
 	}
 
 	// Addresses swapped, see issue #5848

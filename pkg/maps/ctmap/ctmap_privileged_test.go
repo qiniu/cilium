@@ -303,6 +303,8 @@ func TestPrivilegedCtGcTcp(t *testing.T) {
 	}
 	err = natMap.Map.Update(natKey, natVal)
 	require.NoError(t, err)
+	outKey, outVal := *natKey, *natVal
+	outKey.VNI = 151
 	natKey = &nat.NatKey4{
 		TupleKey4Global: tuple.TupleKey4Global{
 			TupleKey4: tuple.TupleKey4{
@@ -334,14 +336,29 @@ func TestPrivilegedCtGcTcp(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, buf, 2)
 
-	// GC and check whether NAT entries have been collected
-	filter := GCFilter{
-		RemoveExpired: true,
-		Time:          39000,
-	}
+	// An endpoint scrub must leave the identical plain flow and its NAT pair intact.
+	scoped, inKey := *ctKey, *natKey
+	scoped.VNI, inKey.VNI = 151, 151
+	require.NoError(t, ctMap.Update(&scoped, ctVal))
+	require.NoError(t, natMap.Update(&outKey, &outVal))
+	require.NoError(t, natMap.Update(&inKey, natVal))
+	filter := GCFilter{MatchVNI: 151, MatchIPs: map[netip.Addr]struct{}{ctKey.GetDestAddr(): {}}}
+	stats := ctMap.doGCForFamily(filter, NatMapNext4, nil, false)
+	require.Equal(t, uint32(1), stats.aliveEntries)
+	require.Equal(t, uint32(1), stats.deleted)
+	_, err = ctMap.Lookup(ctKey)
+	require.NoError(t, err)
+	_, err = natMap.Lookup(natKey)
+	require.NoError(t, err)
+	outKey.VNI = 0
+	_, err = natMap.Lookup(&outKey)
+	require.NoError(t, err)
+
+	// Expiry must remove the remaining plain flow and leave no orphan mappings.
+	filter = GCFilter{RemoveExpired: true, Time: 39000}
 	mcast, next, complete := stream.Multicast[GCEvent]()
 	mcast.Observe(context.Background(), NatMapNext4, func(err error) {})
-	stats := ctMap.doGCForFamily(filter, next, nil, false)
+	stats = ctMap.doGCForFamily(filter, next, nil, false)
 	complete(nil)
 	require.Equal(t, uint32(0), stats.aliveEntries)
 	require.Equal(t, uint32(1), stats.deleted)
@@ -512,6 +529,7 @@ func TestPrivilegedOrphanNatGC(t *testing.T) {
 		Bytes:    216,
 		Lifetime: 37459,
 	}
+	ctKey.VNI = 1
 	err = ctMapAny.Map.Update(ctKey, ctVal)
 	require.NoError(t, err)
 
@@ -533,8 +551,17 @@ func TestPrivilegedOrphanNatGC(t *testing.T) {
 		Addr:    types.IPv4{10, 23, 32, 45},
 		Port:    0x51d6,
 	}
-	err = natMap.Map.Update(natKey, natVal)
-	require.NoError(t, err)
+	// Only VNI 1 has a CT entry. Neither direction in VNI 151 may borrow it.
+	putBoth := func(key *nat.NatKey4, val *nat.NatEntry4) {
+		t.Helper()
+		key.VNI = ctKey.VNI
+		require.NoError(t, natMap.Map.Update(key, val))
+		orphan := *key
+		orphan.VNI = 151
+		require.NoError(t, natMap.Map.Update(&orphan, val))
+	}
+	putBoth(natKey, natVal)
+	outKey := *natKey
 	natKey = &nat.NatKey4{
 		TupleKey4Global: tuple.TupleKey4Global{
 			TupleKey4: tuple.TupleKey4{
@@ -553,15 +580,17 @@ func TestPrivilegedOrphanNatGC(t *testing.T) {
 		Addr:    types.IPv4{10, 23, 32, 45},
 		Port:    0x50d6,
 	}
-	err = natMap.Map.Update(natKey, natVal)
-	require.NoError(t, err)
+	putBoth(natKey, natVal)
 
 	stats := PurgeOrphanNATEntries(ctMapTCP, ctMapAny)
 	require.Equal(t, uint32(1), stats.IngressAlive)
-	require.Equal(t, uint32(0), stats.IngressDeleted)
+	require.Equal(t, uint32(1), stats.IngressDeleted)
 	require.Equal(t, uint32(1), stats.EgressAlive)
-	require.Equal(t, uint32(0), stats.EgressDeleted)
-	// Check that both entries haven't removed
+	require.Equal(t, uint32(1), stats.EgressDeleted)
+	_, err = natMap.Lookup(&outKey)
+	require.NoError(t, err)
+	_, err = natMap.Lookup(natKey)
+	require.NoError(t, err)
 	buf := make(map[string][]string)
 	err = natMap.Map.Dump(buf)
 	require.NoError(t, err)
