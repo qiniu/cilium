@@ -764,7 +764,8 @@ const (
 	GiB
 )
 
-func TestBPFMapSizeCalculation(t *testing.T) {
+// RunBPFMapSizeCalculation takes element sizes from option_test to avoid an import cycle.
+func RunBPFMapSizeCalculation(t *testing.T, ct, nat, neigh, sockRev int) {
 	type sizes struct {
 		CTMapSizeTCP int
 		CTMapSizeAny int
@@ -814,7 +815,7 @@ func TestBPFMapSizeCalculation(t *testing.T) {
 			},
 		},
 		{
-			name:        "dynamic size without any static sizes (512MB, 0.25%)",
+			name:        "dynamic size without any static sizes (512MiB, 0.25%)",
 			totalMemory: 512 * MiB,
 			ratio:       0.0025,
 			want: sizes{
@@ -862,21 +863,21 @@ func TestBPFMapSizeCalculation(t *testing.T) {
 			totalMemory: 16 * GiB,
 			ratio:       0.0025,
 			want: sizes{
-				CTMapSizeTCP: 151765,
-				CTMapSizeAny: 75882,
-				NATMapSize:   151765,
-				NeighMapSize: 151765,
+				CTMapSizeTCP: 143165,
+				CTMapSizeAny: 71582,
+				NATMapSize:   143165,
+				NeighMapSize: 143165,
 			},
 		},
 		{
-			name:        "dynamic size without any static sizes (120GiB, 0.25%)",
+			name:        "dynamic size without any static sizes (30GiB, 0.25%)",
 			totalMemory: 30 * GiB,
 			ratio:       0.0025,
 			want: sizes{
-				CTMapSizeTCP: 284560,
-				CTMapSizeAny: 142280,
-				NATMapSize:   284560,
-				NeighMapSize: 284560,
+				CTMapSizeTCP: 268435,
+				CTMapSizeAny: 134217,
+				NATMapSize:   268435,
+				NeighMapSize: 268435,
 			},
 		},
 		{
@@ -884,10 +885,10 @@ func TestBPFMapSizeCalculation(t *testing.T) {
 			totalMemory: 240 * GiB,
 			ratio:       0.0025,
 			want: sizes{
-				CTMapSizeTCP: 2276484,
-				CTMapSizeAny: 1138242,
-				NATMapSize:   2276484,
-				NeighMapSize: 2276484,
+				CTMapSizeTCP: 2147483,
+				CTMapSizeAny: 1073741,
+				NATMapSize:   2147483,
+				NeighMapSize: 2147483,
 			},
 		},
 		{
@@ -895,10 +896,10 @@ func TestBPFMapSizeCalculation(t *testing.T) {
 			totalMemory: 360 * GiB,
 			ratio:       0.0025,
 			want: sizes{
-				CTMapSizeTCP: 3414726,
-				CTMapSizeAny: 1707363,
-				NATMapSize:   3414726,
-				NeighMapSize: 3414726,
+				CTMapSizeTCP: 3221225,
+				CTMapSizeAny: 1610612,
+				NATMapSize:   3221225,
+				NeighMapSize: 3221225,
 			},
 		},
 		{
@@ -916,7 +917,7 @@ func TestBPFMapSizeCalculation(t *testing.T) {
 			},
 		},
 		{
-			name:        "huge dynamic size ratio gets clamped (8GiB, 98%)",
+			name:        "huge dynamic size ratio gets clamped (16GiB, 98%)",
 			totalMemory: 16 * GiB,
 			ratio:       0.98,
 			want: sizes{
@@ -946,10 +947,10 @@ func TestBPFMapSizeCalculation(t *testing.T) {
 			totalMemory: 3 * GiB,
 			ratio:       0.051,
 			want: sizes{
-				CTMapSizeTCP: util.RoundUp(580503, cpus),
-				CTMapSizeAny: util.RoundUp(290251, cpus),
-				NATMapSize:   util.RoundUp(580503, cpus),
-				NeighMapSize: util.RoundUp(580503, cpus),
+				CTMapSizeTCP: util.RoundUp(547608, cpus),
+				CTMapSizeAny: util.RoundUp(273804, cpus),
+				NATMapSize:   util.RoundUp(547608, cpus),
+				NeighMapSize: util.RoundUp(547608, cpus),
 			},
 			preTestRun: func(vp *viper.Viper) {
 				vp.Set(BPFDistributedLRU, true)
@@ -973,14 +974,7 @@ func TestBPFMapSizeCalculation(t *testing.T) {
 				BPFDistributedLRU:     vp.GetBool(BPFDistributedLRU),
 			}
 
-			// cannot set these from the Sizeof* consts from
-			// pkg/maps/* due to circular dependencies.
-			d.SetMapElementSizes(
-				94, // ctmap.SizeofCTKey + policymap.SizeofCTEntry
-				94, // nat.SizeofNATKey + nat.SizeofNATEntry
-				24, // neighborsmap.SizeofNeighKey6 + neighborsmap.SizeOfNeighValue
-				48, // lbmap.SizeofSockRevNat6Key+lbmap.SizeofSockRevNat6Value
-			)
+			d.SetMapElementSizes(ct, nat, neigh, sockRev)
 
 			if tt.totalMemory > 0 && tt.ratio > 0.0 {
 				d.calculateDynamicBPFMapSizes(logger, vp, tt.totalMemory, tt.ratio)
@@ -996,7 +990,7 @@ func TestBPFMapSizeCalculation(t *testing.T) {
 			}
 
 			if diff := cmp.Diff(tt.want, got); diff != "" {
-				t.Errorf("DaemonConfig.calculateDynamicBPFMapSize (-want +got):\n%s", diff)
+				t.Errorf("DaemonConfig.calculateDynamicBPFMapSizes (-want +got):\n%s", diff)
 			}
 		})
 	}
