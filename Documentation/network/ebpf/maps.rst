@@ -56,7 +56,7 @@ of the total system memory. For example, a given ratio of 0.0025 leads to 0.25%
 of the total system memory to be used for these maps.
 
 This flag affects the following BPF maps that consume most memory in the system:
-``cilium_ct_{4,6}_global``, ``cilium_ct_{4,6}_any``,
+``cilium_ct{4,6}_global``, ``cilium_ct_any{4,6}_global``,
 ``cilium_nodeport_neigh{4,6}``, ``cilium_snat_v{4,6}_external`` and
 ``cilium_lb{4,6}_reverse_sk``.
 
@@ -65,33 +65,35 @@ tracking table based on the number of cores the machine has. ``kube-proxy`` has
 a default of ``32768`` maximum entries per core with a minimum of ``131072``
 entries regardless of the number of cores the machine has.
 
-Cilium has its own connection tracking tables as BPF Maps and the number of
-entries of such maps is calculated based on the amount of total memory in the
-node with a minimum of ``131072`` entries regardless the amount of memory the
-machine has.
+Cilium sizes its TCP and non-TCP connection tracking maps separately, with
+minimums of ``131072`` and ``65536`` entries respectively. The calculation
+uses IPv6 key and value sizes even on IPv4-only nodes.
 
-The following table presents the value that ``kube-proxy`` and Cilium sets for
-their own connection tracking tables when Cilium is configured with
-``--bpf-map-dynamic-size-ratio: 0.0025``.
+The Cilium column below shows the capacity of one TCP map with
+``--bpf-map-dynamic-size-ratio=0.0025``, no explicit map sizes and distributed
+LRU disabled. At the default entry ratios, each TCP entry accounts for 300
+bytes of the shared budget: one CT entry (100 bytes), half a non-TCP CT
+entry (50), one NAT entry (100), one neighbor entry (24) and half a socket
+reverse NAT entry (26). This is a sizing estimate, not kernel memory usage.
 
 +------+--------------+-----------------------+-------------------+
-| vCPU | Memory (GiB) | Kube-proxy CT entries | Cilium CT entries |
+| vCPU | Memory (GiB) | Kube-proxy CT entries | Cilium TCP CT     |
 +------+--------------+-----------------------+-------------------+
 |    1 |         3.75 |                131072 |            131072 |
 +------+--------------+-----------------------+-------------------+
 |    2 |          7.5 |                131072 |            131072 |
 +------+--------------+-----------------------+-------------------+
-|    4 |           15 |                131072 |            131072 |
+|    4 |           15 |                131072 |            134217 |
 +------+--------------+-----------------------+-------------------+
-|    8 |           30 |                262144 |            284560 |
+|    8 |           30 |                262144 |            268435 |
 +------+--------------+-----------------------+-------------------+
-|   16 |           60 |                524288 |            569120 |
+|   16 |           60 |                524288 |            536870 |
 +------+--------------+-----------------------+-------------------+
-|   32 |          120 |               1048576 |           1138240 |
+|   32 |          120 |               1048576 |           1073741 |
 +------+--------------+-----------------------+-------------------+
-|   64 |          240 |               2097152 |           2276480 |
+|   64 |          240 |               2097152 |           2147483 |
 +------+--------------+-----------------------+-------------------+
-|   96 |          360 |               3145728 |           4552960 |
+|   96 |          360 |               3145728 |           3221225 |
 +------+--------------+-----------------------+-------------------+
 
 .. _svc_lb_tuning:

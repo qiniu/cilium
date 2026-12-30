@@ -1720,8 +1720,7 @@ type DaemonConfig struct {
 	// map.
 	SizeofNeighElement int
 
-	// SizeofSockRevElement is the size of an element (key + value) in the neigh
-	// map.
+	// SizeofSockRevElement is the key + value size in the socket reverse NAT map.
 	SizeofSockRevElement int
 
 	// Install ingress/egress routes through uplink on host for Pods when working with
@@ -3164,15 +3163,7 @@ func (c *DaemonConfig) getDynamicSizeCalculator(logger *slog.Logger, dynamicSize
 	// Cap each map size by the maximum. Map size provided by the user will
 	// override the calculated value and also the max. There will be a check
 	// for maximum size later on in DaemonConfig.Validate()
-	//
-	// Calculation examples:
-	//
-	// Memory   CT TCP  CT Any      NAT
-	//
-	//  512MB    33140   16570    33140
-	//    1GB    66280   33140    66280
-	//    4GB   265121  132560   265121
-	//   16GB  1060485  530242  1060485
+	// See Documentation/network/ebpf/maps.rst for capacity examples.
 
 	memoryAvailableForMaps := int(float64(totalMemory) * dynamicSizeRatio)
 	logger.Info(fmt.Sprintf("Memory available for map entries (%.3f%% of %dB): %dB", dynamicSizeRatio*100, totalMemory, memoryAvailableForMaps))
